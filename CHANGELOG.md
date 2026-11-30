@@ -15,8 +15,11 @@ callers to change something are prefixed **BREAKING** and say what to do.
   ProcessInPlant.plant_id (on delete cascade)` line under its header, so a caller can see what a
   `delete_element` will null or delete before running it (direct references; a cascade-deleted
   collection's own `Referenced by` applies in turn). References held by vector, set and
-  time-series groups are listed there by table name (`Child_vector_refs.parent_ref`); group lines
-  are unchanged. Read from SQLite's foreign-key metadata. Every binding forwards the same text.
+  time-series groups are listed there by table name (`Child_vector_refs.parent_ref`). The report
+  uses the declared target name even when a `REFERENCES` clause spells it with different case.
+  It shows every constraint on a scalar, and the reverse list includes generated columns and
+  secondary references on a group's `id`, including all columns of a composite foreign key.
+  Every binding forwards the same text.
 
 ## [0.13.8] — unreleased
 

@@ -230,7 +230,7 @@ static int64_t resolve_enum_value(const std::string& cell, const std::string& co
 
 // The one CSV cell -> Value conversion, for the scalar and the group path alike. Import runs it over
 // every row before its first write, so converting a row is what validates it. `col` is null for a
-// column SELECT * lists but the schema does not (PRAGMA table_info omits generated columns): it
+// column SELECT * lists but the writable schema omits (such as a generated column): it
 // converts as nullable TEXT, and the INSERT then reports it. `fk` and `fk_labels` are set for a
 // foreign key resolved by label here; a self-reference is the caller's (NULL now, resolved in a
 // second pass once every row exists).

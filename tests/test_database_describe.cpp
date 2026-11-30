@@ -318,3 +318,47 @@ TEST(DatabaseDescribe, ReferencedByListsGroupTablesNotParentLinks) {
         << child;
     EXPECT_TRUE(contains(child, "- refs: parent_ref(INTEGER); 0/0 non-empty\n")) << child;
 }
+
+TEST(DatabaseDescribe, ReportsEveryScalarConstraintUsingDeclaredTargetNames) {
+    auto db = open(VALID_SCHEMA("describe_reference_constraints.sql"));
+    const auto meter = db.describe_collection("Meter");
+    const auto start = meter.find("- shared_id (INTEGER)");
+    ASSERT_NE(start, std::string::npos) << meter;
+    const auto scalar = meter.substr(start, meter.find('\n', start) - start);
+    EXPECT_TRUE(contains(scalar, "references Plant, on delete set null")) << scalar;
+    EXPECT_TRUE(contains(scalar, "references Site, on delete cascade")) << scalar;
+
+    const auto plant = db.describe_collection("Plant");
+    EXPECT_TRUE(contains(plant, "  Referenced by: Meter.shared_id (on delete set null)\n")) << plant;
+    const auto site = db.describe_collection("Site");
+    EXPECT_TRUE(contains(site, "Meter.shared_id (on delete cascade)")) << site;
+}
+
+TEST(DatabaseDescribe, ReferencedByIncludesGeneratedColumns) {
+    auto db = open(VALID_SCHEMA("describe_reference_constraints.sql"));
+    const auto site_id = db.create_element("Site", quiver::Element().set("label", "s"));
+    db.create_element("Meter", quiver::Element().set("label", "m").set("external_id", site_id));
+
+    const auto site = db.describe_collection("Site");
+    EXPECT_TRUE(contains(
+        site,
+        "  Referenced by: Meter.site_id (on delete cascade), Meter.shared_id (on delete cascade), "
+        "Meter_vector_samples.id (on delete cascade)\n"
+    )) << site;
+    db.delete_element("Site", site_id);
+    EXPECT_EQ(db.number_of_elements("Meter"), 0);
+}
+
+TEST(DatabaseDescribe, ReferencedByOmitsOnlyTheGroupOwnerPrimaryKeyLink) {
+    auto db = open(VALID_SCHEMA("describe_reference_constraints.sql"));
+    const auto site = db.describe_collection("Site");
+    EXPECT_TRUE(contains(site, "Meter_vector_samples.id (on delete cascade)")) << site;
+
+    // The group's id also references Meter.external_id and participates in (id, category_id).
+    const auto meter = db.describe_collection("Meter");
+    EXPECT_TRUE(contains(
+        meter,
+        "  Referenced by: Meter_vector_samples.id (on delete cascade), Meter_vector_samples.id (on delete cascade), "
+        "Meter_vector_samples.category_id (on delete cascade)\n"
+    )) << meter;
+}

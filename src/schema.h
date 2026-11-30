@@ -21,6 +21,8 @@ struct ColumnDefinition {
 };
 
 struct ForeignKey {
+    int constraint_id = 0;
+    int column_count = 1;
     std::string from_column;
     std::string to_table;
     std::string to_column;
@@ -101,7 +103,11 @@ private:
     std::map<std::string, TableDefinition> tables_;
 
     void load_from_database(sqlite3* db);
-    static std::vector<ColumnDefinition> query_columns(sqlite3* db, const std::string& table);
+    static std::vector<ColumnDefinition> query_columns(
+        sqlite3* db,
+        const std::string& table,
+        std::map<std::string, int>& column_positions
+    );
     static std::vector<ForeignKey> query_foreign_keys(sqlite3* db, const std::string& table);
     static std::vector<Index> query_indexes(sqlite3* db, const std::string& table);
 };

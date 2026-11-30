@@ -2,6 +2,8 @@
 #include "ui_metadata.h"
 #include "utils/string.h"
 
+#include <sqlite3.h>
+
 #include <ostream>
 #include <sstream>
 #include <string>
@@ -188,25 +190,39 @@ std::string on_delete_clause(const ForeignKey& fk) {
     return clause;
 }
 
-// One "  Referenced by: Table.column (on delete ...), ..." line listing every foreign key that
-// points at `collection` -- what a delete_element on it nulls or deletes elsewhere. Tables come in
-// name order, columns in declaration order. A group table's `id` is left out: it ties the rows to
-// their own element, which a delete always takes along. Nothing is written when nothing refers here.
+// foreign_key_list preserves the target spelling in REFERENCES, which can differ from CREATE TABLE.
+std::string declared_table_name(const Schema& schema, const std::string& target) {
+    if (!schema.has_table(target)) {
+        for (const auto& name : schema.table_names()) {
+            if (sqlite3_stricmp(name.c_str(), target.c_str()) == 0) {
+                return name;
+            }
+        }
+    }
+    return target;
+}
+
+// List direct inbound references in table name and source column declaration order.
 void write_referenced_by(std::ostream& out, const Schema& schema, const std::string& collection) {
     std::string entries;
     for (const auto& table_name : schema.table_names()) {
         const bool is_group = schema.is_vector_table(table_name) || schema.is_set_table(table_name) ||
                               schema.is_time_series_table(table_name);
-        const auto* table = schema.get_table(table_name);
-        for (const auto& col_name : table->column_order) {
-            const auto* fk = table->get_foreign_key(col_name);
-            if (!fk || fk->to_table != collection || (is_group && col_name == "id")) {
+        const bool owns_group = is_group && schema.get_parent_collection(table_name) == collection;
+        for (const auto& fk : schema.get_table(table_name)->foreign_keys) {
+            if (sqlite3_stricmp(fk.to_table.c_str(), collection.c_str()) != 0) {
+                continue;
+            }
+            // REFERENCES Owner without a target column also names its primary key.
+            if (owns_group && fk.column_count == 1 && fk.from_column == "id" &&
+                (fk.to_column.empty() || sqlite3_stricmp(fk.to_column.c_str(), "id") == 0) &&
+                fk.on_delete == "CASCADE" && fk.on_update == "CASCADE") {
                 continue;
             }
             if (!entries.empty()) {
                 entries += ", ";
             }
-            entries += table_name + "." + col_name + " (" + on_delete_clause(*fk) + ")";
+            entries += table_name + "." + fk.from_column + " (" + on_delete_clause(fk) + ")";
         }
     }
     if (!entries.empty()) {
@@ -258,8 +274,13 @@ std::string Database::describe_collection(const std::string& collection) const {
         if (scalar.not_null && !scalar.primary_key) {
             out << " NOT NULL";
         }
-        if (const auto* fk = collection_table->get_foreign_key(scalar.name)) {
-            out << " references " << fk->to_table << ", " << on_delete_clause(*fk);
+        bool first_reference = true;
+        for (const auto& fk : collection_table->foreign_keys) {
+            if (fk.from_column == scalar.name) {
+                out << (first_reference ? " references " : "; references ")
+                    << declared_table_name(*impl_->schema, fk.to_table) << ", " << on_delete_clause(fk);
+                first_reference = false;
+            }
         }
         write_ui_clauses(out, impl_->ui_metadata.find(collection, scalar.name), scalar.name);
         out << "; " << non_null_count << " non-null, " << null_count << " null";

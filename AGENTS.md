@@ -863,12 +863,13 @@ Public Database methods follow `verb_[category_]type[_by_id]`:
   null/non-null counts and low-cardinality integer distributions, per-group coverage, and
   foreign keys in both directions. Declarations and statistics share each line, with `; label`,
   `; enum {code: "label"}` and `; tooltip` clauses between them. A scalar FK column reads
-  `(INTEGER) references Plant, on delete set null`; the referenced collection gets one
-  `  Referenced by: Market.plant_id (on delete set null), ...` line right under its header, read
-  from `PRAGMA foreign_key_list` (never column names), listing group-table references by table
-  name (group column lists have no slot for the forward clause) and omitting a group's `id` link
-  to its own element. It exists so a caller sees what `delete_element` will null or delete; it
-  lists direct references only, so a cascade-deleted collection's own `Referenced by` applies next. Enum meanings appear only in `enum {...}`; histograms contain
+  `(INTEGER) references Plant, on delete set null`, with the declared target spelling and a
+  clause for each constraint. The referenced collection gets one
+  `  Referenced by: Market.plant_id (on delete set null), ...` line right under its header.
+  It lists references from `PRAGMA foreign_key_list`, including generated columns and
+  group-table references by table name. Only a group's structural `id` link to its owner is
+  omitted. The line shows the direct effects of `delete_element`. For each cascade-deleted
+  collection, its own `Referenced by` applies next. Enum meanings appear only in `enum {...}`; histograms contain
   numeric codes and counts. `describe()` returns its database/version header followed by the
   exact complete report for every collection, querying statistics for each one. Every sidecar
   clause is present **only when the database was opened via `from_migrations`** (the sole path

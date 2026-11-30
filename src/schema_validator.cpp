@@ -263,7 +263,7 @@ void validate_foreign_keys(const Schema& schema) {
         const auto* table = schema.get_table(table_name);
 
         for (const auto& fk : table->foreign_keys) {
-            // A generated column can carry an FK, but PRAGMA table_info (the Schema's column source) omits it
+            // A generated column can carry an FK even though the writable column list omits it.
             const auto* col = table->get_column(fk.from_column);
             if (!col) {
                 continue;
