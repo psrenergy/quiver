@@ -329,7 +329,8 @@ void Schema::load_from_database(sqlite3* db) {
         TableDefinition table;
         table.name = name;
 
-        auto columns = query_columns(db, name);
+        std::map<std::string, int> column_positions;
+        auto columns = query_columns(db, name, column_positions);
         for (const auto& col : columns) {
             table.column_order.push_back(col.name);
         }
@@ -338,15 +339,23 @@ void Schema::load_from_database(sqlite3* db) {
         }
 
         table.foreign_keys = query_foreign_keys(db, name);
+        // Preserve SQLite's constraint order for multiple references on the same column.
+        std::ranges::stable_sort(table.foreign_keys, {}, [&](const ForeignKey& fk) {
+            return column_positions.at(fk.from_column);
+        });
         table.indexes = query_indexes(db, name);
 
         tables_[name] = std::move(table);
     }
 }
 
-std::vector<ColumnDefinition> Schema::query_columns(sqlite3* db, const std::string& table) {
+std::vector<ColumnDefinition> Schema::query_columns(
+    sqlite3* db,
+    const std::string& table,
+    std::map<std::string, int>& column_positions
+) {
     std::vector<ColumnDefinition> columns;
-    auto sql = "PRAGMA table_info(" + table + ")";
+    auto sql = "PRAGMA table_xinfo(" + table + ")";
 
     sqlite3_stmt* stmt = nullptr;
     if (sqlite3_prepare_v2(db, sql.c_str(), -1, &stmt, nullptr) != SQLITE_OK) {
@@ -356,10 +365,15 @@ std::vector<ColumnDefinition> Schema::query_columns(sqlite3* db, const std::stri
     while (sqlite3_step(stmt) == SQLITE_ROW) {
         ColumnDefinition col;
         const char* name = reinterpret_cast<const char*>(sqlite3_column_text(stmt, 1));
+        col.name = name ? name : "";
+        column_positions.emplace(col.name, sqlite3_column_int(stmt, 0));
+        // Hidden and generated columns participate in FK reporting, but are not writable attributes.
+        if (sqlite3_column_int(stmt, 6) != 0) {
+            continue;
+        }
         const char* type = reinterpret_cast<const char*>(sqlite3_column_text(stmt, 2));
         const char* dflt_value = reinterpret_cast<const char*>(sqlite3_column_text(stmt, 4));
 
-        col.name = name ? name : "";
         std::string type_str = type ? type : "";
         const auto data_type = data_type_from_string(type_str);
         if (!data_type) {
@@ -383,12 +397,15 @@ std::vector<ColumnDefinition> Schema::query_columns(sqlite3* db, const std::stri
 
         columns.push_back(std::move(col));
     }
-    sqlite3_finalize(stmt);
+    if (sqlite3_finalize(stmt) != SQLITE_OK) {
+        throw std::runtime_error("Failed to query columns for table: " + table);
+    }
     return columns;
 }
 
 std::vector<ForeignKey> Schema::query_foreign_keys(sqlite3* db, const std::string& table) {
     std::vector<ForeignKey> fks;
+    std::map<int, int> columns_per_constraint;
     auto sql = "PRAGMA foreign_key_list(" + table + ")";
 
     sqlite3_stmt* stmt = nullptr;
@@ -398,6 +415,8 @@ std::vector<ForeignKey> Schema::query_foreign_keys(sqlite3* db, const std::strin
 
     while (sqlite3_step(stmt) == SQLITE_ROW) {
         ForeignKey fk;
+        fk.constraint_id = sqlite3_column_int(stmt, 0);
+        ++columns_per_constraint[fk.constraint_id];
         const char* to_table = reinterpret_cast<const char*>(sqlite3_column_text(stmt, 2));
         const char* from_col = reinterpret_cast<const char*>(sqlite3_column_text(stmt, 3));
         const char* to_col = reinterpret_cast<const char*>(sqlite3_column_text(stmt, 4));
@@ -412,7 +431,12 @@ std::vector<ForeignKey> Schema::query_foreign_keys(sqlite3* db, const std::strin
 
         fks.push_back(std::move(fk));
     }
-    sqlite3_finalize(stmt);
+    if (sqlite3_finalize(stmt) != SQLITE_OK) {
+        throw std::runtime_error("Failed to query foreign keys for table: " + table);
+    }
+    for (auto& fk : fks) {
+        fk.column_count = columns_per_constraint.at(fk.constraint_id);
+    }
     return fks;
 }
 

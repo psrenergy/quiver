@@ -207,7 +207,8 @@ db:path()                          -- string (database file path)
 db:number_of_elements(collection)  -- integer: how many elements the collection holds right now
 db:describe()                      -- string: database/version header + complete reports for every collection
 db:describe_collection(collection) -- string: structure, UI metadata (including tooltips), scalar
-                                   --         null/non-null counts, integer distributions, group coverage
+                                   --         null/non-null counts, integer distributions, group coverage,
+                                   --         foreign keys ("references X, on delete ..." / "Referenced by")
 db:validate_migrations(path)       -- validate a migrations dir (up then down) in-memory; no return
 \`\`\`
 
@@ -216,6 +217,10 @@ Both **return** a string. Declarations and statistics share each line, with UI c
 Enum meanings appear once in \`enum {...}\`;
 value histograms contain numeric codes and counts, only for non-primary-key INTEGER scalars with
 at most 64 distinct integer values. \`db:describe()\` queries statistics for every collection.
+A foreign-key scalar reads \`plant_id (INTEGER) references Plant, on delete set null\`, and the
+collection it points at gets a \`Referenced by: Market.plant_id (on delete set null), ...\` line
+under its header; references held by vector/set/time-series groups appear there by table name
+(\`Child_vector_refs.parent_ref\`). Read it before deleting: see \`db:delete_element\` below.
 
 \`db:validate_migrations(path)\` applies every \`up.sql\` in version order, then every \`down.sql\` in
 reverse, against a throwaway in-memory database — nothing in \`db\` itself is touched. The round trip
@@ -308,6 +313,11 @@ db:update_element(collection, id, element_table)
 db:update_element_by_label(collection, label, element_table)  -- same update, addressed by label
 db:delete_element(collection, id)
 db:delete_element_by_label(collection, label)             -- same delete, addressed by label
+-- A delete also acts on every row that references the element, as \`Referenced by\` in
+-- db:describe_collection(collection) lists: "on delete set null" leaves those rows with a NULL
+-- reference, "on delete cascade" deletes them -- and a row deleted that way applies its own
+-- collection's \`Referenced by\` in turn, so follow each cascade. Deal with rows you need kept or
+-- non-NULL before deleting.
 
 db:update_relation(collection_from, collection_to, relation_type, id, target_label)
 db:update_relation_by_label(collection_from, collection_to, relation_type, label, target_label)
