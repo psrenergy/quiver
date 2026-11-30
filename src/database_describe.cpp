@@ -179,6 +179,41 @@ void write_ui_clauses(std::ostream& out, const UiAttribute* meta, const std::str
     }
 }
 
+// SQLite's ON DELETE action as a lowercase clause: "SET NULL" -> "on delete set null".
+std::string on_delete_clause(const ForeignKey& fk) {
+    std::string clause = "on delete ";
+    for (char c : fk.on_delete) {
+        clause.push_back((c >= 'A' && c <= 'Z') ? static_cast<char>(c + 32) : c);
+    }
+    return clause;
+}
+
+// One "  Referenced by: Table.column (on delete ...), ..." line listing every foreign key that
+// points at `collection` -- what a delete_element on it nulls or deletes elsewhere. Tables come in
+// name order, columns in declaration order. A group table's `id` is left out: it ties the rows to
+// their own element, which a delete always takes along. Nothing is written when nothing refers here.
+void write_referenced_by(std::ostream& out, const Schema& schema, const std::string& collection) {
+    std::string entries;
+    for (const auto& table_name : schema.table_names()) {
+        const bool is_group = schema.is_vector_table(table_name) || schema.is_set_table(table_name) ||
+                              schema.is_time_series_table(table_name);
+        const auto* table = schema.get_table(table_name);
+        for (const auto& col_name : table->column_order) {
+            const auto* fk = table->get_foreign_key(col_name);
+            if (!fk || fk->to_table != collection || (is_group && col_name == "id")) {
+                continue;
+            }
+            if (!entries.empty()) {
+                entries += ", ";
+            }
+            entries += table_name + "." + col_name + " (" + on_delete_clause(*fk) + ")";
+        }
+    }
+    if (!entries.empty()) {
+        out << "  Referenced by: " << entries << "\n";
+    }
+}
+
 }  // namespace
 
 std::string Database::describe() const {
@@ -203,7 +238,10 @@ std::string Database::describe_collection(const std::string& collection) const {
 
     std::ostringstream out;
     out << "Collection: " << collection << " (" << element_count << " element" << plural(element_count) << ")\n";
+    write_referenced_by(out, *impl_->schema, collection);
     out << "  Scalars:\n";
+
+    const auto* collection_table = impl_->schema->get_table(collection);
 
     for (const auto& scalar : list_scalar_attributes(collection)) {
         const std::string quoted_col = "\"" + scalar.name + "\"";
@@ -219,6 +257,9 @@ std::string Database::describe_collection(const std::string& collection) const {
         }
         if (scalar.not_null && !scalar.primary_key) {
             out << " NOT NULL";
+        }
+        if (const auto* fk = collection_table->get_foreign_key(scalar.name)) {
+            out << " references " << fk->to_table << ", " << on_delete_clause(*fk);
         }
         write_ui_clauses(out, impl_->ui_metadata.find(collection, scalar.name), scalar.name);
         out << "; " << non_null_count << " non-null, " << null_count << " null";

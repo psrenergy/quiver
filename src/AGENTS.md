@@ -233,7 +233,8 @@ shape rather than filename and `directory_iterator` order is unspecified — las
 the collision is diagnosable instead of varying silently by filesystem.
 
 Rendering lives in `database_describe.cpp`: `describe_collection` writes each scalar's
-name/type/flags, then `write_ui_clauses` appends zero to three `"; keyword body"` clauses
+name/type/flags and, for a foreign key, ` references <table>, on delete <action>`, then
+`write_ui_clauses` appends zero to three `"; keyword body"` clauses
 (`label`, `enum`, `tooltip`, in that fixed order), then the scalar's statistics. `describe()`
 appends each complete collection report directly, so both reports include tooltips.
 Only **main-table scalars** are annotated: `print_group_columns` takes no `UiMetadata`,
@@ -559,7 +560,10 @@ impl_->logger->debug("Opening database: {}", path);
 - **`describe*` return complete text reports for agents** (`database_describe.cpp`):
   `describe_collection(c)` combines structure, UI metadata, per-scalar null/non-null counts,
   low-cardinality integer distributions (threshold `kMaxDistributionCardinality`) and per-group coverage in one set of
-  loops. It preserves declaration order, type/constraint flags and bracketed time-series keys.
+  loops, plus foreign keys from `TableDefinition::foreign_keys`: a scalar FK column gets
+  ` references <table>, on delete <action>` after its flags (`on_delete_clause`), and
+  `write_referenced_by` puts one `  Referenced by:` line under the header, walking every table in
+  name order and its columns in declaration order, skipping a group table's `id` parent link. It preserves declaration order, type/constraint flags and bracketed time-series keys.
   `describe()` appends the same reports for every collection after its database/version header,
   querying statistics for every collection. Both build an `std::ostringstream` and return
   `std::string`, with SQL through const `Impl::execute`. Distributions count only `typeof = integer`

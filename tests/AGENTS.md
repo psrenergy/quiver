@@ -32,7 +32,9 @@ C++ core and C API suites live here; binding suites live in each binding's `test
   journal aliases cover both database spellings, including a live Windows rollback journal.
 - `test_database_describe.cpp` covers the reports for agents: combined declaration/statistics
   lines, NULL counts, coverage for all group kinds, primary-key/float/text histogram exclusion
-  and the 64/65 boundary.
+  and the 64/65 boundary, and foreign keys in both directions (`describe_references.sql` for
+  SET NULL/CASCADE scalars, `relations.sql` for group-table references, self-references and the
+  omitted group `id` parent links).
 - `test_database_ui_metadata.cpp` covers the `ui/` TOML sidecar reader (`src/ui_metadata.{h,cpp}`)
   and its render into `describe`/`describe_collection` — the one suite in
   this list that drives `from_migrations` describe output (every other describe assertion in the
@@ -265,7 +267,8 @@ never copy them into a binding.
 
 - `valid/` — `all_types.sql`, `basic.sql`, `collections.sql`, `composite_helpers.sql`,
   `csv_export.sql`, `csv_group_vector_index.sql`, `csv_import_cascade_cycle.sql`,
-  `csv_import_self_cascade.sql`, `describe_multi_group.sql`, `mixed_time_series.sql`,
+  `csv_import_self_cascade.sql`, `describe_multi_group.sql`, `describe_references.sql`,
+  `mixed_time_series.sql`,
   `multi_column_groups.sql`, `multi_dim_time_series.sql`, `multi_time_series.sql`,
   `non_strict_vector.sql`, `nullable_time_series.sql`, `relations.sql`,
   `shared_group_columns.sql`, `time_series_date_columns.sql`

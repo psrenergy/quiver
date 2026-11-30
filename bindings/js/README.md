@@ -197,8 +197,11 @@ The describe methods give agents the schema, attribute meanings and data coverag
 
 - `describe()` -- Database/version header followed by complete reports for every collection
 - `describeCollection(collection)` -- One collection's structure, UI metadata (including tooltips),
-  scalar null/value statistics and group coverage, returned as a string. Enum meanings appear
-  once in `enum {...}`; value histograms contain numeric codes and counts.
+  scalar null/value statistics, group coverage and foreign keys in both directions, returned as a
+  string. Enum meanings appear once in `enum {...}`; value histograms contain numeric codes and
+  counts. A foreign-key column reads `references Plant, on delete set null`, and the referenced
+  collection gets a `Referenced by: Market.plant_id (on delete set null), ...` line: what a delete
+  there will null or cascade-delete.
 - `isHealthy()` -- Check database health
 - `path()` -- Get database file path
 - `currentVersion()` -- Get current schema version

@@ -5,6 +5,19 @@ All notable changes to Quiver are recorded here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Entries that require
 callers to change something are prefixed **BREAKING** and say what to do.
 
+## [0.13.9] — unreleased
+
+### Added
+
+- **`describe` / `describe_collection` report foreign keys in both directions.** A foreign-key
+  scalar now reads `- plant_id (INTEGER) references Plant, on delete set null; ...`, and the
+  referenced collection gets a `  Referenced by: Market.plant_id (on delete set null),
+  ProcessInPlant.plant_id (on delete cascade)` line under its header, so a caller can see what a
+  `delete_element` will null or delete before running it (direct references; a cascade-deleted
+  collection's own `Referenced by` applies in turn). References held by vector, set and
+  time-series groups are listed there by table name (`Child_vector_refs.parent_ref`); group lines
+  are unchanged. Read from SQLite's foreign-key metadata. Every binding forwards the same text.
+
 ## [0.13.8] — unreleased
 
 ### Changed
@@ -1660,6 +1673,7 @@ are functionally identical to 0.10.0.
   `read_time_series_group` emits for a NULL STRING cell — so feeding a read result back with the
   mask stripped was UB. A NULL entry, or a NULL per-column data pointer, is now SQL NULL.
 
+[0.13.9]: https://github.com/psrenergy/quiver/compare/v0.13.8...v0.13.9
 [0.13.8]: https://github.com/psrenergy/quiver/compare/v0.13.5...v0.13.8
 [0.13.5]: https://github.com/psrenergy/quiver/compare/v0.13.4...v0.13.5
 [0.13.4]: https://github.com/psrenergy/quiver/compare/v0.13.3...v0.13.4

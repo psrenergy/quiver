@@ -51,3 +51,22 @@ describe("describeCollection", () => {
     }
   });
 });
+
+describe("describe references", () => {
+  test("shows a foreign key on both ends", () => {
+    const db = Database.fromSchema(
+      ":memory:",
+      SCHEMA_PATH.replace("collections.sql", "describe_references.sql"),
+    );
+    try {
+      expect(db.describeCollection("Market")).toContain(
+        "- plant_id (INTEGER) references Plant, on delete set null; 0 non-null, 0 null\n",
+      );
+      expect(db.describeCollection("Plant")).toContain(
+        "  Referenced by: Market.plant_id (on delete set null), ProcessInPlant.plant_id (on delete cascade)\n",
+      );
+    } finally {
+      db.close();
+    }
+  });
+});

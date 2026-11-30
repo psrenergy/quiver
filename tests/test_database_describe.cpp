@@ -269,3 +269,52 @@ TEST(DatabaseDescribe, TimeSeriesBracketsPrimaryKeyDimensionsOnly) {
     EXPECT_TRUE(contains(resource, "- load: [date_time], [block], load(REAL), flag(INTEGER); 0/0 non-empty\n"))
         << resource;
 }
+
+// A foreign key shows on the referencing column (target and delete rule) and, the half a caller
+// about to delete needs, on the referenced collection right under its header.
+TEST(DatabaseDescribe, ReportsReferencesInBothDirections) {
+    auto db = open(VALID_SCHEMA("describe_references.sql"));
+    db.create_element("Plant", quiver::Element().set("label", std::string("p1")));
+    db.create_element("Market", quiver::Element().set("label", std::string("m1")).set("plant_id", std::string("p1")));
+    db.create_element(
+        "ProcessInPlant",
+        quiver::Element().set("label", std::string("x1")).set("plant_id", std::string("p1"))
+    );
+
+    auto market = db.describe_collection("Market");
+    EXPECT_TRUE(contains(market, "- plant_id (INTEGER) references Plant, on delete set null; 1 non-null, 0 null"))
+        << market;
+    EXPECT_FALSE(contains(market, "Referenced by")) << market;
+
+    auto process = db.describe_collection("ProcessInPlant");
+    EXPECT_TRUE(
+        contains(process, "- plant_id (INTEGER) NOT NULL references Plant, on delete cascade; 1 non-null, 0 null")
+    ) << process;
+
+    auto plant = db.describe_collection("Plant");
+    EXPECT_TRUE(plant.starts_with(
+        "Collection: Plant (1 element)\n"
+        "  Referenced by: Market.plant_id (on delete set null), ProcessInPlant.plant_id (on delete cascade)\n"
+        "  Scalars:\n"
+    )) << plant;
+}
+
+// Group-table references are listed under their table name; a group's `id` link to its own
+// element is not a reference, and group lines themselves stay unchanged.
+TEST(DatabaseDescribe, ReferencedByListsGroupTablesNotParentLinks) {
+    auto db = open(VALID_SCHEMA("relations.sql"));
+
+    auto parent = db.describe_collection("Parent");
+    EXPECT_TRUE(contains(
+        parent,
+        "  Referenced by: Child.parent_id (on delete set null), Child_set_mentors.mentor_id (on delete cascade), "
+        "Child_set_parents.parent_ref (on delete cascade), Child_time_series_events.sponsor_id (on delete set null), "
+        "Child_vector_refs.parent_ref (on delete set null)\n"
+    )) << parent;
+
+    auto child = db.describe_collection("Child");
+    EXPECT_TRUE(contains(child, "  Referenced by: Child.sibling_id (on delete set null)\n")) << child;
+    EXPECT_TRUE(contains(child, "- sibling_id (INTEGER) references Child, on delete set null; 0 non-null, 0 null\n"))
+        << child;
+    EXPECT_TRUE(contains(child, "- refs: parent_ref(INTEGER); 0/0 non-empty\n")) << child;
+}

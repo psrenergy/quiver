@@ -60,3 +60,20 @@ TEST_F(SandboxTest, DescribeCollectionStatistics) {
                db:describe_collection("Configuration"), "reports differ")
     )LUA");
 }
+
+TEST_F(SandboxTest, DescribeReportsReferences) {
+    auto db = quiver::Database::from_schema(
+        ":memory:",
+        VALID_SCHEMA("describe_references.sql"),
+        {.read_only = false, .console_level = quiver::LogLevel::Off}
+    );
+    quiver::Sandbox sandbox(db);
+    sandbox.run(R"LUA(
+        local market = db:describe_collection("Market")
+        assert(market:find("- plant_id (INTEGER) references Plant, on delete set null;", 1, true), market)
+        local referenced_by = "  Referenced by: Market.plant_id (on delete set null), " ..
+                              "ProcessInPlant.plant_id (on delete cascade)\n"
+        assert(db:describe_collection("Plant"):find(referenced_by, 1, true), "missing Referenced by")
+        assert(db:describe():find(referenced_by, 1, true), "describe() missing Referenced by")
+    )LUA");
+}

@@ -318,7 +318,9 @@ public:
     // describe(): database/version header followed by every collection's complete report.
     std::string describe() const;
     // describe_collection(): one collection's structure, UI metadata (including tooltips), scalar
-    // null/non-null counts, low-cardinality integer distributions and per-group coverage counts.
+    // null/non-null counts, low-cardinality integer distributions, per-group coverage counts, and
+    // foreign keys in both directions (each FK column's target and delete rule, and a
+    // "Referenced by" line on the collection they point at).
     std::string describe_collection(const std::string& collection) const;
 
     // CSV operations
