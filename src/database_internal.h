@@ -108,7 +108,7 @@ std::optional<T> read_single_value(const Result& result) {
 
 // Find all dimension columns for a time series table: every PK column except
 // "id", returned in declaration order (column_order is populated from
-// PRAGMA table_info, which reports columns in declaration order). These are the
+// PRAGMA table_xinfo, which reports columns in declaration order). These are the
 // columns the writers key a row on. Throws if the table has none, so callers
 // don't repeat the empty check.
 inline std::vector<std::string> find_dimension_columns(const TableDefinition& table_def) {

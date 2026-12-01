@@ -13,6 +13,20 @@ callers to change something are prefixed **BREAKING** and say what to do.
   or `%Y-%m` rejected every value, e.g. `Timestamp 2028 is not valid ... with format %Y`. The day
   now defaults to the 1st, so `2028` imports as `2028-01-01T00:00:00`.
 
+### Added
+
+- **`describe` / `describe_collection` report foreign keys in both directions.** A foreign-key
+  scalar now reads `- plant_id (INTEGER) references Plant, on delete set null; ...`, and the
+  referenced collection gets a `  Referenced by: Market.plant_id (on delete set null),
+  ProcessInPlant.plant_id (on delete cascade)` line under its header, so a caller can see what a
+  `delete_element` will null or delete before running it (direct references; a cascade-deleted
+  collection's own `Referenced by` applies in turn). References held by vector, set and
+  time-series groups are listed there by table name (`Child_vector_refs.parent_ref`). The report
+  uses the declared target name even when a `REFERENCES` clause spells it with different case.
+  It shows every constraint on a scalar, and the reverse list includes generated columns and
+  secondary references on a group's `id`, including all columns of a composite foreign key.
+  Every binding forwards the same text.
+
 ## [0.13.8] — unreleased
 
 ### Changed
@@ -1668,7 +1682,7 @@ are functionally identical to 0.10.0.
   `read_time_series_group` emits for a NULL STRING cell — so feeding a read result back with the
   mask stripped was UB. A NULL entry, or a NULL per-column data pointer, is now SQL NULL.
 
-[0.13.9]: https://github.com/psrenergy/quiver/compare/v0.13.8...HEAD
+[0.13.9]: https://github.com/psrenergy/quiver/compare/v0.13.8...v0.13.9
 [0.13.8]: https://github.com/psrenergy/quiver/compare/v0.13.5...v0.13.8
 [0.13.5]: https://github.com/psrenergy/quiver/compare/v0.13.4...v0.13.5
 [0.13.4]: https://github.com/psrenergy/quiver/compare/v0.13.3...v0.13.4

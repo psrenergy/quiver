@@ -2,6 +2,8 @@
 #include "ui_metadata.h"
 #include "utils/string.h"
 
+#include <sqlite3.h>
+
 #include <ostream>
 #include <sstream>
 #include <string>
@@ -179,6 +181,55 @@ void write_ui_clauses(std::ostream& out, const UiAttribute* meta, const std::str
     }
 }
 
+// SQLite's ON DELETE action as a lowercase clause: "SET NULL" -> "on delete set null".
+std::string on_delete_clause(const ForeignKey& fk) {
+    std::string clause = "on delete ";
+    for (char c : fk.on_delete) {
+        clause.push_back((c >= 'A' && c <= 'Z') ? static_cast<char>(c + 32) : c);
+    }
+    return clause;
+}
+
+// foreign_key_list preserves the target spelling in REFERENCES, which can differ from CREATE TABLE.
+std::string declared_table_name(const Schema& schema, const std::string& target) {
+    if (!schema.has_table(target)) {
+        for (const auto& name : schema.table_names()) {
+            if (sqlite3_stricmp(name.c_str(), target.c_str()) == 0) {
+                return name;
+            }
+        }
+    }
+    return target;
+}
+
+// List direct inbound references in table name and source column declaration order.
+void write_referenced_by(std::ostream& out, const Schema& schema, const std::string& collection) {
+    std::string entries;
+    for (const auto& table_name : schema.table_names()) {
+        const bool is_group = schema.is_vector_table(table_name) || schema.is_set_table(table_name) ||
+                              schema.is_time_series_table(table_name);
+        const bool owns_group = is_group && schema.get_parent_collection(table_name) == collection;
+        for (const auto& fk : schema.get_table(table_name)->foreign_keys) {
+            if (sqlite3_stricmp(fk.to_table.c_str(), collection.c_str()) != 0) {
+                continue;
+            }
+            // REFERENCES Owner without a target column also names its primary key.
+            if (owns_group && fk.column_count == 1 && fk.from_column == "id" &&
+                (fk.to_column.empty() || sqlite3_stricmp(fk.to_column.c_str(), "id") == 0) &&
+                fk.on_delete == "CASCADE" && fk.on_update == "CASCADE") {
+                continue;
+            }
+            if (!entries.empty()) {
+                entries += ", ";
+            }
+            entries += table_name + "." + fk.from_column + " (" + on_delete_clause(fk) + ")";
+        }
+    }
+    if (!entries.empty()) {
+        out << "  Referenced by: " << entries << "\n";
+    }
+}
+
 }  // namespace
 
 std::string Database::describe() const {
@@ -203,7 +254,10 @@ std::string Database::describe_collection(const std::string& collection) const {
 
     std::ostringstream out;
     out << "Collection: " << collection << " (" << element_count << " element" << plural(element_count) << ")\n";
+    write_referenced_by(out, *impl_->schema, collection);
     out << "  Scalars:\n";
+
+    const auto* collection_table = impl_->schema->get_table(collection);
 
     for (const auto& scalar : list_scalar_attributes(collection)) {
         const std::string quoted_col = "\"" + scalar.name + "\"";
@@ -219,6 +273,14 @@ std::string Database::describe_collection(const std::string& collection) const {
         }
         if (scalar.not_null && !scalar.primary_key) {
             out << " NOT NULL";
+        }
+        bool first_reference = true;
+        for (const auto& fk : collection_table->foreign_keys) {
+            if (fk.from_column == scalar.name) {
+                out << (first_reference ? " references " : "; references ")
+                    << declared_table_name(*impl_->schema, fk.to_table) << ", " << on_delete_clause(fk);
+                first_reference = false;
+            }
         }
         write_ui_clauses(out, impl_->ui_metadata.find(collection, scalar.name), scalar.name);
         out << "; " << non_null_count << " non-null, " << null_count << " null";

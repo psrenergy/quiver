@@ -32,7 +32,8 @@ ruff.toml         # Lint/format config; lint is isort only (select = ["I"])
 ## Rules and gotchas
 
 - **Collection reports for agents**: `describe_collection` returns structure, UI metadata (including
-  tooltips), scalar statistics and group coverage. `describe` appends these same complete reports
+  tooltips), scalar statistics, group coverage and foreign keys in both directions (`references`
+  clause, `Referenced by` line). `describe` appends these same complete reports
   after its database/version header; both forward the C string without binding-side formatting.
 - **CFFI ABI-mode** — no compiler required at install time; `_c_api.py` declarations must match
   the C headers exactly (struct layout mismatches corrupt silently). After C API changes, run

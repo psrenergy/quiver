@@ -20,7 +20,8 @@ pubspec.yaml      # Version must match CMakeLists.txt (checked by scripts/assert
 ## Rules and gotchas
 
 - **Collection reports for agents**: `describeCollection` returns structure, UI metadata (including
-  tooltips), scalar statistics and group coverage. `describe` appends these same complete reports
+  tooltips), scalar statistics, group coverage and foreign keys in both directions (`references`
+  clause, `Referenced by` line). `describe` appends these same complete reports
   after its database/version header; both forward the C string without binding-side formatting.
 - **Sandbox prints use the database logger.** Each `print()` emits one flushed INFO entry
   with normal Lua conversions and tabs. `logPath` on `open`/`fromSchema`/`fromMigrations` selects

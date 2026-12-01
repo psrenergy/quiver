@@ -233,7 +233,8 @@ shape rather than filename and `directory_iterator` order is unspecified — las
 the collision is diagnosable instead of varying silently by filesystem.
 
 Rendering lives in `database_describe.cpp`: `describe_collection` writes each scalar's
-name/type/flags, then `write_ui_clauses` appends zero to three `"; keyword body"` clauses
+name/type/flags and, for a foreign key, ` references <table>, on delete <action>`, then
+`write_ui_clauses` appends zero to three `"; keyword body"` clauses
 (`label`, `enum`, `tooltip`, in that fixed order), then the scalar's statistics. `describe()`
 appends each complete collection report directly, so both reports include tooltips.
 Only **main-table scalars** are annotated: `print_group_columns` takes no `UiMetadata`,
@@ -559,7 +560,15 @@ impl_->logger->debug("Opening database: {}", path);
 - **`describe*` return complete text reports for agents** (`database_describe.cpp`):
   `describe_collection(c)` combines structure, UI metadata, per-scalar null/non-null counts,
   low-cardinality integer distributions (threshold `kMaxDistributionCardinality`) and per-group coverage in one set of
-  loops. It preserves declaration order, type/constraint flags and bracketed time-series keys.
+  loops, plus foreign keys from `TableDefinition::foreign_keys`. Each scalar gets a
+  ` references <table>, on delete <action>` clause per constraint after its flags. Target names
+  follow SQLite's case-insensitive identifier comparison and use the declared table spelling.
+  The `  Referenced by:` line walks every table's foreign keys, including those on generated
+  columns. `PRAGMA table_xinfo` supplies their declaration positions while its hidden flag keeps
+  them out of the writable attribute list. Table names and column declaration order govern
+  presentation. Only a group's single-column structural `id` link to its owner is suppressed.
+  Counting rows per constraint ID in `PRAGMA foreign_key_list` keeps every column of a
+  composite reference visible, even when it shares the structural link's `id` mapping.
   `describe()` appends the same reports for every collection after its database/version header,
   querying statistics for every collection. Both build an `std::ostringstream` and return
   `std::string`, with SQL through const `Impl::execute`. Distributions count only `typeof = integer`
@@ -597,8 +606,7 @@ impl_->logger->debug("Opening database: {}", path);
   Import converts every cell through one `convert_cell` (`database_csv_import.cpp`) before
   writing, so validation and the write cannot disagree. It picks a branch on the column's
   declared type alone (`query_columns` already types a TEXT `date_` column DATE_TIME), and a
-  column the Schema does not list (`PRAGMA table_info` omits generated columns, which `SELECT *`
-  returns) converts as nullable TEXT.
+  column the writable schema omits (such as a generated column returned by `SELECT *`) converts as nullable TEXT.
 - **`update_element` / `delete_element` / the vector+set group writers verify the id exists** (via
   `Impl::require_element`) and throw Pattern 2 `"Element not found: ..."` — no silent no-op.
   The two time-series writers do not: `upsert_time_series_row` always writes one row, so a bad id
