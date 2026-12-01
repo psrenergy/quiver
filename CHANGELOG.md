@@ -7,6 +7,12 @@ callers to change something are prefixed **BREAKING** and say what to do.
 
 ## [0.13.9] — unreleased
 
+### Fixed
+
+- **`import_csv` accepts a `date_time_format` without a day.** A format like `%Y` (yearly series)
+  or `%Y-%m` rejected every value, e.g. `Timestamp 2028 is not valid ... with format %Y`. The day
+  now defaults to the 1st, so `2028` imports as `2028-01-01T00:00:00`.
+
 ### Added
 
 - **`describe` / `describe_collection` report foreign keys in both directions.** A foreign-key
