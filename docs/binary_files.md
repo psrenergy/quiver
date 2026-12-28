@@ -35,6 +35,7 @@ Because the dimensions are columns of the file:
 - Dimension names must be unique ignoring upper and lower case (`Stage` and `stage` cannot both
   be dimensions).
 - A dimension name cannot be empty.
+- A file has at most 253 dimensions.
 
 ## Reading a file with other tools
 

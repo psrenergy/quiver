@@ -47,12 +47,32 @@ callers to change something are prefixed **BREAKING** and say what to do.
     pyarrow, polars or DuckDB — fails with `Cannot open_file: '<path>.parquet' is not a Quiver
     binary file: <reason>`. Read with anything; write only through Quiver.
   - New limits, each a `Cannot validate: ...` or `Cannot open_file: ...` error: a dimension size
-    above 2,147,483,647, a grid above 2^63-1 bytes, and a geometry whose row group would reach the
-    2 GiB Parquet page limit.
+    above 2,147,483,647, a grid above 2^63-1 bytes, and a file whose single record would reach the
+    2 GiB Parquet page limit (2^28 labels), and a file of more than 253 dimensions.
 
   In Lua, `db:bin_to_csv` now also refuses a path whose `.toml` would be the database file or one
   of its journals, and the binary writers check `<path>.parquet` instead of `<path>.qvr` /
   `<path>.toml`.
+
+- **Building Quiver from source now builds Apache Arrow C++ 27.0.0** (its parquet module, static,
+  private to `libquiver`). The first configure-and-build downloads Arrow and the dependencies it
+  bundles (Thrift, Boost, zlib, Snappy, simdjson, xsimd, uriparser) and takes several minutes longer (a clean
+  Debug build on a 14-core Windows machine went from 4.7 to 7.5 minutes); no system package is
+  needed. No API changed. Binary files are created and their footers read through it: a file that
+  is not valid Parquet is refused with `... is not a Quiver binary file: it is not a valid Parquet
+  file: <Arrow's reason>`, and creating a file takes about 10 seconds per GB of values in a Release build.
+  A file with more than about 30,000 labels is about 25% larger than its values.
+
+  *Adapt:* on Windows without long paths enabled, a build directory deeper than about 50
+  characters may fail to unpack Arrow's bundled Boost (not reproduced; the Dart hook and the wheel
+  build choose deeper directories). Enable long paths (`LongPathsEnabled=1`) if it does.
+
+  *Adapt:* on Windows, `libquiver.dll` now also needs `MSVCP140_ATOMIC_WAIT.dll`; the Visual C++
+  2019 (16.8) or later redistributable provides it next to the `MSVCP140.dll` it already needed.
+  If you build from source, the build machine needs network access to `github.com` and
+  `apache.org` on the first build, and on Windows without long paths enabled the build
+  directory's path must stay under about 50 characters (Boost unpacks files 200 characters below
+  it).
 
 ### Fixed
 

@@ -85,7 +85,7 @@ src/json/                   # Internal nlohmann/json file reader; no public head
 src/binary/                 # Binary C++ implementation
   binary_file.cpp             # BinaryFile class (Pimpl impl) + write registry
   binary_utils.h              # Shared file-extension and column-name constants, day_of_year, position_in_parent
-  parquet_layout.h / .cpp     # The Parquet container: write_skeleton, read_footer (no Parquet library)
+  parquet_layout.h / .cpp     # The Parquet container: write_skeleton, read_footer (over Arrow's parquet module)
   csv_converter.cpp           # bin_to_csv/csv_to_bin + the file-local CSVConverter they share
   iteration.cpp               # first_dimensions/next_dimensions impls + dimension_sizes_at_values/dimension_start_at_values
   binary_metadata.cpp         # BinaryMetadata factories, serialization, validation
@@ -1169,8 +1169,12 @@ Bound in **Julia and Lua** (root design decision); Lua binds these C++ classes d
 
 ### On-Disk Format
 
-`path.parquet` is a Parquet file written and read by `src/binary/parquet_layout.{h,cpp}` with no Parquet library
-(root design decision, which also lists the rejected formats). Two entry points, both taking the extensionless
+`path.parquet` is a Parquet file created, and its footer read, by `src/binary/parquet_layout.{h,cpp}` through
+Apache Arrow's parquet module (`::parquet`, aliased `pq` there because `quiver::parquet` shadows the name; root
+design decision, which also lists the rejected formats). The file holds no Thrift, Snappy or page encoding of
+its own: it sets writer properties, streams batches, and checks `FileMetaData`. Arrow reads and writes through
+two small stream adapters (`Sink`, `Source`) over `std::fstream`, so a path means the same file to Arrow and
+to `BinaryFile`'s own streams (Arrow's file classes read a path as UTF-8 on Windows). Two entry points, both taking the extensionless
 path: `parquet::write_skeleton(path, metadata)` and `parquet::read_footer(path)`.
 
 - **Schema**: one row per (cell, label), cells in row-major order and the label innermost. Columns, all
@@ -1178,41 +1182,80 @@ path: `parquet::write_skeleton(path, metadata)` and `parquet::read_footer(path)`
   `label` (`binary`, STRING); `value` (`double`). `LABEL_COLUMN`/`VALUE_COLUMN` live in `binary_utils.h`, and
   `BinaryMetadata::validate()` keeps dimension names from colliding with them or with each other.
 - **Written once**: `write_skeleton` creates the *whole* file at open-for-write, every value NaN, footer
-  included, so the file is valid Parquet from that moment and after every `write()`. The dimension and label
-  chunks are dictionary-encoded (`RLE_DICTIONARY`) and Snappy-compressed (`snappy_compress`, a file-local raw
-  Snappy block writer); a dimension column is RLE runs computed from the strides and carries min/max statistics,
-  the label column is one bit-packed run whose period the compressor is told. Neither is ever touched again.
-- **The value chunk** of each row group is a single `PLAIN`, uncompressed data page with no statistics and no
-  CRC, preceded by 0-7 zero bytes so its payload starts on a multiple of 8. The payload is the raw
+  included, so the file is valid Parquet from that moment and after every `write()`. It goes through
+  `pq::ParquetFileWriter` in batches of 2^16 rows, so no column is ever whole in memory. The dimension and label
+  chunks are dictionary-encoded (`RLE_DICTIONARY`) and Snappy-compressed, one data page per chunk; a dimension
+  column goes through `WriteBatch` and carries min/max statistics, the label column through `WriteArrow` with a
+  `DictionaryArray` (the dictionary and its indices, so Arrow hashes no label per row) and carries none. Neither
+  is ever touched again. Creation costs about 10 s per GB of payload in Release (200 s in Debug), most of it Arrow's
+  dictionary encoder hashing each dimension value and run-length encoding the indices; Arrow has no direct
+  dictionary path for an integer column. Above about 30,000 labels the label chunk stops compressing: its index
+  cycle (`n_labels` x the index bit width) is longer than the 64 KB block Arrow's Snappy matches within, so a file
+  is about 25% larger than its payload (500 cells x 40,000 labels: 192 MiB for 153 MiB of values; the label chunk of
+  a group is 16.9 MB where the hand-written compressor made it 1.9 MB).
+- **The value chunk** of each row group is a single `PLAIN`, uncompressed V1 data page with no statistics and no
+  CRC (`writer_properties()`: unlimited `data_pagesize` and `max_rows_per_page`, no dictionary, no statistics, no
+  page index, no size statistics). Its payload is not aligned: Arrow has no way to pad before a page, so the
+  multiple-of-8 start the hand-written writer gave it is gone. The payload is the raw
   little-endian doubles of whole records (a record is the `labels.size()` doubles of one cell) — the same bytes
   the `.qvr` held — and `write()` overwrites them in place through a read/write stream. Do not add statistics,
   a checksum, compression or nullability to it: each one either goes stale on a patch or moves the offsets.
   NaN stays the null (`read(dims, allow_nulls = false)` throws on one).
-- **Row groups**: `cells_per_group = min(cells, max(256, 2^20 / n_labels))`. About 2^20 rows per group; the
-  256-cell floor is there because a dictionary is per column chunk, so with very many labels a group of few
-  cells would be mostly label names. Every group holds that many whole records, the last possibly fewer. A
+- **Row groups**: `cells_per_group = min(cells, max(floor, 2^20 / n_labels))`, with
+  `floor = clamp(2^23 / n_labels, 1, 256)`. About 2^20 rows per group; the 256-cell floor is there because a
+  dictionary is per column chunk, so with very many labels a group of few cells would be mostly label names. The
+  floor yields above 32,768 labels, where it would make a value page larger than 64 MiB: Arrow holds a page in
+  memory until the chunk is closed, so the row group, not the file, bounds the writer's memory (a single record
+  larger than 64 MiB is its own group). Measured peak working set of `quiver_cli` creating a file, Release, the
+  Lua label table included: 24 MB at 10 labels, 100 MB at 32,768, 148 MB at 40,000, 382 MB at 1,000,000 (the
+  hand-written writer: 16, 41, 63 and 299 MB). Every group holds that many whole records, the last possibly fewer. A
   group whose value page would reach 2 GiB (a page size is an `i32`) is refused with Pattern 1
-  `Cannot open_file: a row group of ...`.
+  `Cannot open_file: a row group of ...`; that now takes a single record of 2^28 labels, so no test reaches it.
 - **The offset table**: `Layout{cells_per_group, payload_offsets}` — per row group, the file offset of its first
-  double. A value page's header is varint-sized, so the offsets are a table, not arithmetic.
+  double: `data_page_offset + total_compressed_size - rows * 8` from Arrow's metadata (`payload_offset`), the
+  last `rows * 8` bytes of a chunk that is one uncompressed page. A page header's size varies with the row
+  count, so the offsets are a table, not arithmetic.
   `BinaryFile::calculate_file_position` is `payload_offsets[cell / cells_per_group] + (cell % cells_per_group) *
   labels.size() * 8`, with `cell` the row-major index. A writer gets the table from `write_skeleton`, a reader
   from `read_footer`.
 - **Footer**: the metadata's `to_toml()` text under the key-value key `quiver` (`METADATA_KEY`), and
   `created_by = "quiver <version>"` (`QUIVER_VERSION`, a per-source compile definition in `src/CMakeLists.txt`).
   There is no `.toml` beside a `.parquet`.
-- **Open-for-read validation**: `read_footer` decides from the footer alone (file-local Thrift compact reader
-  that skips unknown fields) that the file is exactly what `write_skeleton` produces, and builds the offset
-  table from it. It requires: the `PAR1` magic at both ends and a footer inside the file; the `quiver` key,
+- **Open-for-read validation**: `read_footer` decides from the footer and the file's first four bytes alone (`pq::ParquetFileReader::Open`, which
+  reads nothing else, then `metadata()`) that the file
+  is what `write_skeleton` produces, and builds the offset
+  table from it. It requires: a footer Arrow decodes (anything else, a truncated or non-Parquet file included,
+  is `...: it is not a valid Parquet file: <Arrow's message>`); the leading magic `PAR1` (Arrow checks only the
+  trailing one); the `quiver` key,
   holding metadata that passes `from_toml_content`; a flat schema of the dimensions (by name, in order), then
   `label`, then a `required double` `value`; a row count equal to the grid; row groups of one size (the last may
   be shorter) of whole records, one chunk per column; and for every value chunk — uncompressed, `PLAIN`, no
-  dictionary, no min/max, exactly one data page (its size equals the header `value_page_header(rows)` builds
-  plus `rows * 8`), inside the file. Any miss is Pattern 1
+  dictionary, no min/max, one data page (`rows` values, and at most `MAX_PAGE_HEADER_BYTES` = 32 bytes beyond
+  `rows * 8`: Arrow's header is 19 to 31 bytes and two pages take at least 38), inside the file, starting exactly
+  where the label chunk of its row group ends (nothing reads the page header, so a wrong `data_page_offset` would
+  otherwise read as wrong values with no error); and last,
+  `created_by` starting with `quiver ` — pyarrow can be told to write this whole layout, and the check comes
+  last so that a re-saved file is still refused for what is wrong with its layout. The page check is a bound,
+  not the exact header size the hand-written reader compared against: a forged file whose single page header
+  carries a CRC would pass it. Any miss is Pattern 1
   `Cannot open_file: '<path>.parquet' is not a Quiver binary file: <reason>`; a missing file is
   `File not found: <path>.parquet`. So a Parquet file from another writer is rejected even when it carries the
-  `quiver` key — a file another tool re-saved comes back with `value` compressed or dictionary-encoded, or with
-  statistics (the pyarrow-written `tests/fixtures/parquet_*.parquet`).
+  `quiver` key — a file another tool re-saved comes back with `value` compressed or dictionary-encoded, with
+  statistics, or in several pages (the pyarrow-written `tests/fixtures/parquet_*.parquet`). A hostile footer is
+  Arrow's to survive, within two limits `validated_footer` sets on its `ReaderProperties`, because Arrow decodes
+  the whole footer before any check here runs. The Thrift **container** limit is
+  `max(256, file size / 4 MiB + 2)`: a full row group is at least 2^19 rows, so a file cannot hold more row groups
+  than that, and no other list of a Quiver footer is longer; the floor of 256 also covers the schema list (the root,
+  the dimensions, `label`, `value`), so `write_skeleton` refuses more than 253 dimensions with Pattern 1
+  `Cannot open_file: <n> dimensions exceed the 253 a binary file can have` (a `ponytail:` comment marks the pair). With Arrow's default of
+  1,000,000, 21 MB of minimal column chunks decoded into 4.8 GB before the file was refused; now that file is
+  refused at 34 MB peak, and the worst input for the new limit (256 row groups of 256 chunks, 199 KB) costs
+  143 MB in a Debug build. The bound grows with the file size, so it is weak for a hostile file of many GB. The
+  Thrift **string** limit is the file size: the metadata TOML holds every label, and Arrow's default of 100 MB
+  refused a file of 1,900,000 labels that `write_skeleton` had just written. The container limit is tested
+  (`GarbageFileIsRejected`, `DimensionCountIsLimitedToWhatTheReaderAccepts`); the string limit and that reopen
+  are not (a 176 MB file), they were run by hand. A `std::bad_alloc` from Arrow is not mapped to
+  the `not a Quiver binary file` message.
 - **The reader ignores the label and dimension columns.** It never decodes a dictionary page, a Snappy block or
   a page header: labels and coordinates come from the footer's metadata, values from the offset table. Those
   columns exist for other readers, and the C++ suites therefore pass whatever their bytes are —

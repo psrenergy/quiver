@@ -58,3 +58,14 @@ pq.write_table(
 )
 # The key over columns it does not describe.
 pq.write_table(table(("stage", "block"), QUIVER), ROOT / "parquet_resaved_other_columns.parquet")
+# The value column as Quiver lays it out but for its pages: each record a data page of its own.
+RAW = dict(compression="NONE", use_dictionary=False, write_statistics=False, data_page_version="1.0")
+pq.write_table(
+    table(("row", "col"), QUIVER),
+    ROOT / "parquet_resaved_pages.parquet",
+    data_page_size=1,
+    write_batch_size=len(LABELS),
+    **RAW,
+)
+# The whole layout of a Quiver file, one page per chunk included. Only the writer's name tells it apart.
+pq.write_table(table(("row", "col"), QUIVER), ROOT / "parquet_resaved_layout.parquet", **RAW)

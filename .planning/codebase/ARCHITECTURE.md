@@ -33,7 +33,7 @@ Host applications
                           src/database.cpp + src/schema.cpp
 
 Internal file services: src/csv/ + src/xlsx/ + src/ui_metadata.cpp
-Outputs: SQLite databases, .qvr binary data + .toml metadata, CSV, JSON return strings
+Outputs: SQLite databases, .parquet binary files (metadata in the footer; .csv + .toml text form), CSV, JSON return strings
 ```
 
 The core is a library rather than a server. `src/CMakeLists.txt` builds `quiver`, optionally builds the shared C wrapper `quiver_c`, and builds `quiver_cli`. Application calls execute synchronously in the caller's process; there is no HTTP request layer or application service container.

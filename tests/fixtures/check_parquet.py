@@ -2,11 +2,11 @@
 
     uv run --with pyarrow --with duckdb python tests/fixtures/check_parquet.py [path/to/quiver_cli]
 
-Quiver's own reader takes the record offsets from the footer and reads raw doubles. It never decodes a
-dimension column, the label column, a Snappy block or a page header, so the C++ suites pass whatever those
-bytes are. Here quiver_cli writes the files and two readers that share no code with the writer, or with each
-other, read them back: pyarrow every column, the row groups, the statistics and the footer key; DuckDB every
-row through SQL. Both then filter on the value column, which finds a cell rewritten after its first write only
+Quiver writes the files through Arrow's Parquet writer, but its own reader takes the record offsets from the
+footer and reads raw doubles. It never decodes a dimension column, the label column or a page header, so the
+C++ suites pass whatever those bytes are. Here quiver_cli writes the files and two readers read them back:
+pyarrow (the same Parquet library, through Python) every column, the row groups, the statistics and the
+footer key; DuckDB (its own Parquet reader) every row through SQL. Both then filter on the value column, which finds a cell rewritten after its first write only
 if the file carries no stale statistics for it. CI runs this after the C++ build (.github/workflows/ci.yml).
 """
 
@@ -28,9 +28,10 @@ CLI = sys.argv[1] if len(sys.argv) > 1 else BUILT_CLI
 
 # name: rows, cols, labels
 GEOMETRIES = {
-    # A row group is max(256, 2^20 / labels) cells: two of 1,024 cells and a last one of 102.
+    # A row group is max(floor, 2^20 / labels) cells, floor = clamp(2^23 / labels, 1, 256): two of 1,024
+    # cells and a last one of 102.
     "groups": (50, 43, 1024),
-    # The label index cycles every 6,001 values of 13 bits, 78,013 bytes: past a 2-byte Snappy copy offset.
+    # Many labels and few cells: 256 cells would be a group, so the 12 there are make one of 72,012 rows.
     "far": (3, 4, 6001),
     # One cell, far below the 256-cell floor.
     "single": (1, 1, 3),
@@ -94,7 +95,7 @@ def check(path, rows, cols, n):
     assert metadata.created_by.startswith("quiver "), metadata.created_by
     toml = tomllib.loads(metadata.metadata[b"quiver"].decode())
     assert toml["labels"] == labels and toml["dimension_sizes"] == [rows, cols], toml
-    cells_per_group = min(len(cells), max(256, 2**20 // n))
+    cells_per_group = min(len(cells), max(min(256, max(1, 2**23 // n)), 2**20 // n))
     assert metadata.num_row_groups == math.ceil(len(cells) / cells_per_group), metadata.num_row_groups
     first = 0
     for g in range(metadata.num_row_groups):
@@ -108,7 +109,6 @@ def check(path, rows, cols, n):
         value = group.column(3)
         assert value.compression == "UNCOMPRESSED" and set(value.encodings) <= {"PLAIN", "RLE"}, value
         assert not value.has_dictionary_page and (value.statistics is None or not value.statistics.has_min_max), value
-        assert (value.data_page_offset + value.total_compressed_size - group.num_rows * 8) % 8 == 0, value
         first += group.num_rows
     assert first == len(row)
 

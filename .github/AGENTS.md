@@ -18,16 +18,19 @@ before either platform's native tests. The strict check compiles the actual JS b
 | `publish-python.yml` | push/PR to master + `workflow_dispatch` | cibuildwheel on a ubuntu+ubuntu-arm+windows+macos matrix (targets in `bindings/python/AGENTS.md`); validates wheel contents and tests bundled loading before pytest; the PyPI publish job runs only on `workflow_dispatch` and requires all four platform wheels (trusted publishing, `skip-existing: true`, `environment: pypi`) |
 | `publish-js.yml` | `workflow_dispatch` | npm publish with bundled native libs (see below) |
 
-**The `build` job cross-checks the binary files against foreign Parquet readers.** On its two
+**The `build` job cross-checks the binary files with pyarrow and DuckDB.** On its two
 `ubuntu-24.04` legs (Release and Debug), right after `ctest`, one step runs
 `pip install --quiet pyarrow duckdb` and `python3 tests/fixtures/check_parquet.py`: `quiver_cli`
 writes three files and pyarrow and DuckDB read every row back (dimension columns, labels,
 bit-exact values, row groups, a filter on a rewritten cell). Quiver's own reader takes offsets from
 the footer and reads raw doubles, so the C++ suites pass whatever the other columns hold; this step
 is the only check of them. The script finds `build/bin/quiver_cli` itself, and system `pip` works
-for the reason given under the Codecov note below. pyarrow and duckdb are unpinned. It runs on one
-OS because the writer has no platform-specific code; locally it is
-`uv run --with pyarrow --with duckdb python tests/fixtures/check_parquet.py`.
+for the reason given under the Codecov note below. pyarrow and duckdb are unpinned. pyarrow is the
+same Arrow parquet code Quiver writes through, so DuckDB is the only reader here that shares none
+with the writer. The step runs on Linux only: the files the Windows and macOS builds of Arrow
+write are checked by no CI job (locally:
+`uv run --with pyarrow --with duckdb python tests/fixtures/check_parquet.py`, last run on Windows
+Debug).
 
 The Python publish gate quotes its required glob patterns and counts matching files in an
 array under `nullglob`. Do not use `ls` to detect missing matches: an unmatched glob disappears,
@@ -66,6 +69,25 @@ Composite actions in `.github/actions/`:
   uses it for all three OSes, in every job that loads the native library except `dart-coverage`,
   whose `dart test` builds the library through the Dart hook (`bindings/dart/hook/build.dart`) and
   never reads `build/`. Do not add it back.
+  **Apache Arrow is outside that cache.** It is built by `ExternalProject` into `build/arrow/`
+  (root `AGENTS.md`, "Build System"), not `build/_deps`, so every job that builds the core
+  downloads Arrow and its bundled dependencies (Boost's tarball is the large one) and compiles
+  them — 7 minutes of Arrow alone on a 14-core Windows machine, more on a 4-core runner. The sccache
+  launcher is forwarded to Arrow, so a warm sccache covers the compile but not the downloads or
+  Arrow's configure. Do not add `build/arrow` to the cache path: a Debug tree is about 3 GB.
+  No CI job has run with it yet, so the real cost per job is not measured. About 21 jobs per pull
+  request build the core (`ci.yml`: 8 `build` legs, the coverage jobs, 3 `bun-test`, the Dart hook;
+  `publish-python.yml`: 4 wheel builds), and the Windows legs (Visual Studio generator), the Dart
+  hook and cibuildwheel have no compiler launcher. Open: caching only the install prefix
+  (`build/arrow/<Config>`, about 650 MB for MSVC Debug) would need `quiver_add_arrow()` to accept a
+  prebuilt prefix, keyed on everything that changes the build (the function's arguments, not just
+  the version), or a stale Arrow links silently.
+  **The Arrow pin is tied to GCC 11 compiling it.** Arrow documents GCC 12 as its Linux floor, and
+  `scripts/build_native_linux.sh` builds the published x86_64 natives with devtoolset-11 in
+  manylinux2014 (the newest GCC that image offers; a newer image breaks the script's glibc 2.17
+  gate). 27.0.0 compiled there in a manual run of the same image and flags; the script itself,
+  with its patchelf and portability-gate steps, has not been run with Arrow. Run `publish-s3`'s
+  Linux legs before merging an Arrow bump.
 - `codecov` — the one `codecov/codecov-action` step every coverage job uploads through: inputs
   `files`, `flags`, `plugins` (empty = the CLI's default set) and `token` (a composite action
   cannot read `secrets`, so the caller passes `secrets.CODECOV_TOKEN`).

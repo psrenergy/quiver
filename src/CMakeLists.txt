@@ -119,6 +119,8 @@ target_link_libraries(quiver
         OpenXLSX::OpenXLSX
         # Direct edge for the pugixml DOM header src/xlsx reaches through XLXmlParser.hpp.
         pugixml::static
+        # Apache Arrow's parquet module, static (cmake/Dependencies.cmake).
+        quiver_parquet
 )
 
 # Set library properties

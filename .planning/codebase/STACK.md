@@ -76,6 +76,7 @@ last_mapped_at: 2026-10-07
 
 - SQLite 3.53.4, PSR-maintained sqlite3-cmake fork: storage engine, linked as `SQLite::SQLite3` (`cmake/Dependencies.cmake`, `src/CMakeLists.txt`).
 - toml++ 3.4.0: binary metadata and UI metadata parsing (`cmake/Dependencies.cmake`, `src/binary/binary_metadata.cpp`, `src/ui_metadata.cpp`).
+- Apache Arrow C++ 27.0.0 (parquet module): creates binary files and reads their footers; built by ExternalProject, static and private (`cmake/Dependencies.cmake` `quiver_add_arrow()`, `src/binary/parquet_layout.cpp`).
 - spdlog 1.17.0: per-database stderr and file sinks (`cmake/Dependencies.cmake`, `src/database.cpp`).
 - Lua 5.4.8 via lua-cmake tag `lua-cmake/v5.4.8.0`, and sol2 3.5.0: embedded sandbox (`cmake/Dependencies.cmake`, `src/sandbox/sandbox.cpp`).
 - csv-parser 5.3.0: shared streaming parser for Lua CSV reads and database import; threads and SIMD disabled (`cmake/Dependencies.cmake`, `src/csv/csv_read.cpp`, `src/database_csv_import.cpp`).

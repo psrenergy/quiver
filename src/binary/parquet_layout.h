@@ -7,7 +7,8 @@
 #include <string>
 #include <vector>
 
-// The Parquet container of a Quiver binary file, written and read without a Parquet library.
+// The Parquet container of a Quiver binary file, created and its footer read through Apache Arrow's parquet
+// module. Records are then read and overwritten in place by BinaryFile, at the offsets given here.
 //
 // One row per (cell, label), label innermost:
 //   required int32 <dimension 1..n>   1-based, the values of the dims map
@@ -36,8 +37,8 @@ struct Footer {
 // Creates the whole file with every value NaN, footer included, so it is valid Parquet on return.
 Layout write_skeleton(const std::string& file_path, const BinaryMetadata& metadata);
 
-// Reads the footer and checks, from the footer alone, that the file has the layout write_skeleton
-// produces. A Parquet file from another writer is rejected even when it carries the "quiver" key.
+// Reads the footer and checks, from it and the file's first four bytes alone, that the file has the
+// layout write_skeleton produces. A Parquet file from another writer is rejected even when it carries the "quiver" key.
 Footer read_footer(const std::string& file_path);
 
 }  // namespace quiver::parquet

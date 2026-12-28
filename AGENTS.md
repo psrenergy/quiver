@@ -111,7 +111,8 @@ Settled questions — don't relitigate without the user; each was decided delibe
   file-taking variants of every `quiver_expression_*`. An open decision: in Lua, `==` and `<`
   between two files, and `==` between two expressions, are always true (sol2's automatic
   `__eq`/`__lt` over the expression-returning C++ operators); this design leaves that unchanged.
-- **A binary file is one Parquet file, written and read by Quiver's own code.** `path` +
+- **A binary file is one Parquet file, written through Apache Arrow's parquet module and patched
+  in place by Quiver.** `path` +
   `.parquet` replaced the `.qvr` + `.toml` pair, so DuckDB, pyarrow, polars, pandas, Spark,
   DataFusion and Parquet2.jl read a file directly and nothing has to travel beside it. The layout
   is long: one row per (cell, label), label innermost, with a `required int32` column per dimension
@@ -129,7 +130,9 @@ Settled questions — don't relitigate without the user; each was decided delibe
   (`bin_to_csv` writes `.csv` + `.toml`, `csv_to_bin` reads them); old `.qvr` files are not
   readable and there is no converter — regenerate them (the one bridge: a `.csv` + `.toml` pair
   `bin_to_csv` wrote before the upgrade goes through `csv_to_bin` once its `version` is `"2"`). Rejected, with what was measured: `.npy` (not self-describing, and not popular enough for the maintainer);
-  HDF5 / NetCDF / libduckdb / arrow-cpp (dependency weight — the core adds none for this); Arrow
+  HDF5 / NetCDF / libduckdb (dependency weight); a hand-written Parquet writer and footer reader
+  (Thrift compact codec, Snappy compressor; it shipped first, and the maintainer rejected owning
+  format code in favour of the library); Arrow
   IPC (stock DuckDB cannot read it, and the long layout is 1.75x the raw payload); a wide layout
   with one column per label (a record scatters over `n_labels` buffers: 3-6x slower through mmap,
   500-1500x through streams); statistics on `value` (after an in-place patch DuckDB and pyarrow
@@ -137,8 +140,21 @@ Settled questions — don't relitigate without the user; each was decided delibe
   so NaN is still the null — `nullif(value, 'nan'::double)` in SQL); delta-encoded dimensions or an
   integer label index (Parquet2.jl cannot read `DELTA_BINARY_PACKED`, the names disappear from
   DuckDB, and it saves nothing below ~500 labels); a sidecar next to the `.parquet` (two sources of
-  truth). Known costs: Quiver owns a hand-written Parquet writer/reader, a Thrift
-  compact codec and a Snappy compressor included (`src/binary/parquet_layout.cpp`, ~950 lines), and no Quiver test decodes what it writes for the
+  truth). Known costs: the Arrow build (Build System); creating a file encodes every row of the
+  dimension and label columns, about 100 MB/s of payload in Release on the development machine
+  (5 MB/s in a Debug build, where Arrow is unoptimized too), where the hand-written writer went
+  as fast as the disk took the bytes, up to 1 GB/s; Arrow decodes a whole footer before Quiver can
+  refuse it, into about 230x its size, so `read_footer` caps Arrow's Thrift list size by the file
+  size (a crafted 21 MB file went from 4.8 GB to 34 MB before refusal; the worst case found is
+  143 MB for a 199 KB file in a Debug build) and a file has at most 253 dimensions
+  (`Cannot open_file: <n> dimensions exceed the 253 a binary file can have`); above about 30,000 labels a file is about 25% larger than the hand-written writer made
+  it (192 against 157 MiB at 500 cells x 40,000 labels), because Arrow's Snappy matches within
+  64 KB blocks and the label index cycle is longer than that; creating such a file peaks at
+  1.3x to 2.4x the old writer's memory (148 against 63 MB at 40,000 labels), bounded by the row
+  group and not by the file; the published binaries embed Arrow, Thrift and simdjson (Apache-2.0),
+  Snappy, xsimd and uriparser (BSD-3), zlib and Boost, and ship no third-party licence or NOTICE
+  text yet — open, for the maintainer; no Quiver test decodes
+  what is written for the
   columns its own reader skips (`tests/fixtures/check_parquet.py` is the pyarrow and DuckDB
   cross-check, run by `ci.yml`'s `build` job on its `ubuntu-24.04` legs and in no local suite); a file with one giant innermost dimension and four or fewer labels is +25% to +100%
   larger than its raw payload; NaN is still the null. Layout, row groups and validation:
@@ -651,6 +667,51 @@ JS has no generator — update the hand-written symbol table in `bindings/js/src
   pugixml 1.15, nowide 11.3.1 on Windows); its CMake policy-floor override is scoped to the
   dependency for CMake 4. Documentation/examples/tests/benchmarks/LTO are disabled.
   nlohmann/json v3.12.0 is header-only and build-only; its tests and installation are disabled.
+- **Apache Arrow C++ 27.0.0 (parquet module) is the one dependency not added by FetchContent.**
+  `quiver_add_arrow()` in `cmake/Dependencies.cmake` builds it with `ExternalProject` into
+  `build/arrow/` (source `src/arrow_ep`, build `b/`, Arrow's own fetched dependencies `d/`,
+  install `<Config>/`) and exposes it as the INTERFACE target `quiver_parquet`, linked PRIVATE and
+  static into `quiver`: three imported archives (`parquet`, `arrow`, `arrow_bundled_dependencies`),
+  the `ARROW_STATIC`/`PARQUET_STATIC` definitions, and the system libraries Arrow needs. As a
+  subdirectory Arrow would share this project's namespaces (its Boost is declared
+  `OVERRIDE_FIND_PACKAGE`, it adds ~100 global targets and its own `install()` rules, and it sets
+  the build type and flags at directory scope), so it runs as a separate CMake process and the
+  toolchain is forwarded by hand: compiler (not under Visual Studio), compiler launcher, build
+  type, MSVC runtime, and on macOS architecture, sysroot and the 13.3 deployment floor
+  (repeated there because `Platform.cmake` is included later). `CMAKE_<LANG>_FLAGS` are not
+  forwarded, so a coverage build does not instrument Arrow. The build is minimal: static only,
+  `ARROW_PARQUET` + `ARROW_WITH_SNAPPY`, `ARROW_DEPENDENCY_SOURCE=BUNDLED` (Arrow downloads and
+  builds Thrift, Boost, zlib, Snappy, simdjson, xsimd and uriparser itself — no system package is
+  used), no mimalloc/re2/utf8proc/tests/utilities/encryption, and **`ARROW_SIMD_LEVEL=NONE` with
+  `ARROW_RUNTIME_SIMD_LEVEL=NONE`**, the same pre-AVX2 rule as `CSV_NO_SIMD`. Those two options do
+  not reach the bundled Snappy, which probes for SSSE3, SSE4.2 CRC32 and BMI2 by compiling an
+  intrinsic; MSVC accepts one with no `/arch` flag, so Snappy's compressor used `crc32`
+  unconditionally. `quiver_add_arrow()` writes `build/arrow/snappy_no_simd.cmake`, which sets the
+  three `SNAPPY_HAVE_*` results to 0, and passes it as `CMAKE_PROJECT_INCLUDE`, which Arrow hands
+  to the projects it builds — do not remove it. Checked by disassembly on MSVC Debug: `snappy.lib`
+  holds no `crc32`/`bzhi`/`pshufb`, and the only such instructions (and the only AVX-512 ones) in
+  `arrow_bundled_dependencies.lib` are in simdjson's `westmere`/`icelake` kernels, which simdjson
+  selects by CPUID at run time. Not run on a pre-SSE4.2 machine. Each configuration
+  installs into its own directory, so a multi-config generator never links Debug against Release.
+  On Linux the target adds `--exclude-libs` for the three archives, because Arrow marks its API
+  `visibility("default")` even when static; macOS has no equivalent yet and exports those symbols.
+  Costs measured on Windows (MSVC, Ninja, Debug, 14 cores): Arrow alone takes 7 minutes, and a
+  clean build went from 4.7 to 7.5 minutes because the two overlap; the build tree grows by 3 GB;
+  and once code uses the library `libquiver.dll` grows (a writer plus a reader: 4.6 to 11.9 MB in
+  Release, 17.9 to 60.2 MB in Debug) and gains a runtime dependency on `MSVCP140_ATOMIC_WAIT.dll`
+  (part of the VC++ 2019 16.8+ redistributable). Boost unpacks files 204 characters below the
+  build directory (test sources that are never compiled; the deepest object file is 114), so on a
+  Windows machine without long paths enabled the build directory's own path would have to stay
+  under about 50 characters. Two consumers choose that directory themselves and exceed it: the
+  Dart hook (about 100 characters) and the cibuildwheel wheel build (about 56). Whether
+  extraction really fails there is not reproduced: the development machine has
+  `LongPathsEnabled=1`. Arrow documents GCC 12 as its floor on Linux, and the published x86_64
+  natives are built with GCC 11 (manylinux2014, `scripts/build_native_linux.sh`): 27.0.0 compiles
+  there, so test a version bump in that image first. Verified on Windows (Ninja Debug, Visual
+  Studio Release, and the Dart hook's Ninja Release build from an empty cache: 25 minutes with
+  other suites running, 456 Dart tests passed on the result) and in the manylinux2014 GCC 11
+  image; macOS, the Xcode generator, the Dart hook off Windows, the wheel build and Linux aarch64
+  have not been built with it, and no CI job has run.
 - **Targets**: `quiver` (core), `quiver_c`, `quiver_cli`, `quiver_tests`, `quiver_c_tests`,
   `quiver_benchmark`, `quiver_sandbox`. Outputs: executables/DLLs → `build/bin/`, libs → `build/lib/`.
   There is no `install()`/`find_package(quiver)` package: a C++ consumer adds Quiver with

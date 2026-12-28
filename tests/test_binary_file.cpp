@@ -20,7 +20,10 @@
 #include <vector>
 
 using namespace quiver;
+using testing::AllOf;
+using testing::EndsWith;
 using testing::HasSubstr;
+using testing::StartsWith;
 using testing::ThrowsMessage;
 namespace fs = std::filesystem;
 
@@ -61,6 +64,20 @@ protected:
             ThrowsMessage<std::runtime_error>(
                 "Cannot open_file: '" + path + ".parquet' is not a Quiver binary file: " + reason
             )
+        );
+    }
+
+    // The same, for a file Arrow's Parquet reader refuses: `detail` is part of what Arrow says about it.
+    void expect_not_a_parquet_file(const std::string& detail) const {
+        EXPECT_THAT(
+            [&] { BinaryFile::open_file(path, 'r'); },
+            ThrowsMessage<std::runtime_error>(AllOf(
+                StartsWith(
+                    "Cannot open_file: '" + path +
+                    ".parquet' is not a Quiver binary file: it is not a valid Parquet file: "
+                ),
+                HasSubstr(detail)
+            ))
         );
     }
 
@@ -230,27 +247,6 @@ TEST_F(BinaryTempFileFixture, WriteModeOnUnwritablePath) {
         [&] { BinaryFile::open_file(missing, 'w', make_simple_metadata()); },
         ThrowsMessage<std::runtime_error>("Failed to open_file: cannot write '" + missing + ".parquet'")
     );
-}
-
-// A row group is one data page per column, and a page size is an int32: 256 cells (the floor of a row group)
-// of 2^20 labels are 2^31 bytes of values. Refused before the file is created.
-TEST_F(BinaryTempFileFixture, WriteModeRejectsARowGroupPastThePageLimit) {
-    BinaryMetadata md;
-    md.version = "2";
-    md.unit = "MW";
-    md.dimensions = {{"row", 256, std::nullopt}};
-    md.labels.reserve(size_t{1} << 20);
-    for (size_t k = 0; k < size_t{1} << 20; ++k) {
-        md.labels.push_back(std::to_string(k));
-    }
-    EXPECT_THAT(
-        [&] { BinaryFile::open_file(path, 'w', md); },
-        ThrowsMessage<std::runtime_error>(
-            "Cannot open_file: a row group of 256 cells with 1048576 labels would reach the 2 GiB limit of a "
-            "Parquet page"
-        )
-    );
-    EXPECT_FALSE(fs::exists(path + ".parquet"));
 }
 
 TEST_F(BinaryTempFileFixture, WriteModeWithoutMetadata) {
@@ -863,7 +859,8 @@ TEST_F(BinaryTempFileFixture, SingleTimeDimensionSkipsConsistencyCheck) {
 // BinaryParquetContainer
 // ============================================================================
 
-// A row group is max(256, 2^20 / labels) cells of whole records. 1,024 labels make that 1,024 cells, so
+// A row group is max(floor, 2^20 / labels) cells of whole records, floor = clamp(2^23 / labels, 1, 256).
+// 1,024 labels make that 1,024 cells, so
 // 50 x 43 = 2,150 cells are two full row groups and a last one of 102 cells.
 TEST_F(BinaryTempFileFixture, RoundTripAcrossRowGroupsWithShortLastGroup) {
     write_backwards_and_read_every_record(make_grid_metadata(50, 43, 1024));
@@ -874,23 +871,21 @@ TEST_F(BinaryTempFileFixture, RoundTripOfSingleCellFile) {
     write_backwards_and_read_every_record(make_grid_metadata(1, 1, 3));
 }
 
-// The label column is a dictionary index that cycles every 6,001 values of 13 bits: 78,013 bytes, past the
-// 65,535 a 2-byte Snappy copy offset reaches. 12 cells make the page longer than one cycle.
-TEST_F(BinaryTempFileFixture, RoundTripWithLabelIndexPeriodAbove64KiB) {
+// Many labels and few cells: 6,001 labels put the 256-cell floor above the 12 cells there are, so the file
+// is one row group of 72,012 rows.
+TEST_F(BinaryTempFileFixture, RoundTripWithManyLabelsInOneShortGroup) {
     write_backwards_and_read_every_record(make_grid_metadata(3, 4, 6001));
 }
 
-// The value payload of every row group starts on a multiple of 8 and holds the records as raw doubles.
-TEST_F(BinaryTempFileFixture, ValuesAreRawAlignedDoubles) {
+// The value payload of a row group holds the records as raw doubles.
+TEST_F(BinaryTempFileFixture, ValuesAreRawDoubles) {
     {
         auto writer = BinaryFile::open_file(path, 'w', make_simple_metadata());
         writer.write({1234.5, -6789.25}, {{"row", 1}, {"col", 1}});
     }
     const auto bytes = read_file_bytes();
     const double record[2] = {1234.5, -6789.25};
-    const auto offset = bytes.find(std::string(reinterpret_cast<const char*>(record), sizeof(record)));
-    ASSERT_NE(offset, std::string::npos);
-    EXPECT_EQ(offset % 8, 0u);
+    EXPECT_NE(bytes.find(std::string(reinterpret_cast<const char*>(record), sizeof(record))), std::string::npos);
 }
 
 TEST_F(BinaryTempFileFixture, NeverWrittenFileReadsAsNulls) {
@@ -913,22 +908,22 @@ TEST_F(BinaryTempFileFixture, TruncatedFileIsRejected) {
     const auto bytes = read_file_bytes();
 
     write_file_bytes(bytes.substr(0, bytes.size() / 2));
-    expect_not_a_quiver_file("it does not start and end with the Parquet magic 'PAR1'");
+    expect_not_a_parquet_file("magic bytes not found");
 
     write_file_bytes(bytes.substr(0, 8));
-    expect_not_a_quiver_file("it is too short to be a Parquet file");
+    expect_not_a_parquet_file("magic bytes not found");
 
     // Both magics and the footer length survive, the bytes between them do not
     write_file_bytes(bytes.substr(0, 4) + bytes.substr(bytes.size() - 8));
-    expect_not_a_quiver_file("its footer length exceeds the file");
+    expect_not_a_parquet_file("smaller than the size reported by footer");
 }
 
 TEST_F(BinaryTempFileFixture, GarbageFileIsRejected) {
     write_file_bytes(std::string(64, 'x'));
-    expect_not_a_quiver_file("it does not start and end with the Parquet magic 'PAR1'");
+    expect_not_a_parquet_file("magic bytes not found");
 
     write_file_bytes("");
-    expect_not_a_quiver_file("it is too short to be a Parquet file");
+    expect_not_a_parquet_file("file size is 0 bytes");
 
     // The Parquet envelope around a footer that is not Thrift
     auto write_footer = [this](const std::string& footer) {
@@ -938,19 +933,91 @@ TEST_F(BinaryTempFileFixture, GarbageFileIsRejected) {
         );
     };
     write_footer(std::string(100, '\xFF'));
-    expect_not_a_quiver_file("its footer is malformed");
+    expect_not_a_parquet_file("Couldn't deserialize thrift");
 
-    // Well-formed Thrift the reader must not follow to the end. Field 15, which it skips, as a list nested
-    // 100 deep: a level costs one byte, and skipping recurses (20,000 levels overflowed the stack).
+    // Well-formed Thrift nested 100 deep, in a field no reader knows: Arrow's Thrift depth limit stops it
     write_footer("\xF9" + std::string(99, '\x19') + '\x03' + '\0');
-    expect_not_a_quiver_file("its footer is malformed");
+    expect_not_a_parquet_file("Exceeded depth limit");
 
-    // A schema, and a list of row groups, of empty structs: one byte each, and many more once stored
-    // (a 20 MB schema took 5 GB before the file was refused for having no 'quiver' key).
+    // A schema, and a list of row groups, of empty structs: refused for their missing required fields
     write_footer("\x29\x3C" + std::string(3, '\0') + '\0');
-    expect_not_a_quiver_file("its footer is malformed");
+    expect_not_a_parquet_file("Invalid data");
     write_footer("\x49\x1C" + std::string(1, '\0') + '\0');
-    expect_not_a_quiver_file("its footer is malformed");
+    expect_not_a_parquet_file("Invalid data");
+
+    // A list longer than a file of this size can need (here 1,000 row groups; the limit is 256 below 1 GiB)
+    // is refused at its header, before its elements are decoded: a footer of minimal column chunks decodes
+    // into about 230 times its size.
+    write_footer("\x49\xFC\xE8\x07" + std::string(1000, '\0') + '\0');
+    expect_not_a_parquet_file("Exceeded size limit");
+}
+
+// The reader caps the lists of a footer it has not checked yet at 256 entries (more for a file above 1 GiB),
+// and the schema is one of them: the root, the dimensions, label and value.
+TEST_F(BinaryTempFileFixture, DimensionCountIsLimitedToWhatTheReaderAccepts) {
+    auto metadata_of = [](int n_dimensions) {
+        std::vector<std::string> names;
+        for (int i = 1; i <= n_dimensions; ++i) {
+            names.push_back("d" + std::to_string(i));
+        }
+        return BinaryMetadata::from_element(
+            Element()
+                .set("version", "2")
+                .set("initial_datetime", "2025-01-01T00:00:00")
+                .set("unit", "MW")
+                .set("dimensions", names)
+                .set("dimension_sizes", std::vector<int64_t>(names.size(), 1))
+                .set("labels", {"val"})
+        );
+    };
+    {
+        auto writer = BinaryFile::open_file(path, 'w', metadata_of(253));
+    }
+    EXPECT_NO_THROW(BinaryFile::open_file(path, 'r'));
+
+    EXPECT_THAT(
+        [&] { BinaryFile::open_file(path, 'w', metadata_of(254)); },
+        ThrowsMessage<std::runtime_error>("Cannot open_file: 254 dimensions exceed the 253 a binary file can have")
+    );
+}
+
+// Arrow checks only the magic that ends a file.
+TEST_F(BinaryTempFileFixture, LeadingMagicIsRequired) {
+    {
+        auto writer = BinaryFile::open_file(path, 'w', make_simple_metadata());
+    }
+    auto bytes = read_file_bytes();
+    bytes[0] = 'X';
+    write_file_bytes(bytes);
+    expect_not_a_quiver_file("it does not start with the Parquet magic 'PAR1'");
+}
+
+// Nothing reads a page header, so a value chunk recorded at the wrong offset would read as wrong values.
+TEST_F(BinaryTempFileFixture, ValueChunkMustFollowItsLabelChunk) {
+    {
+        auto writer = BinaryFile::open_file(path, 'w', make_simple_metadata());
+        writer.write({1234.5, -6789.25}, {{"row", 1}, {"col", 1}});
+    }
+    auto bytes = read_file_bytes();
+    const double record[2] = {1234.5, -6789.25};
+    const auto payload = bytes.find(std::string(reinterpret_cast<const char*>(record), sizeof(record)));
+    ASSERT_NE(payload, std::string::npos);
+
+    // data_page_offset is field 9 of the chunk's metadata, right after field 7: the byte 0x26, then the offset
+    // as a zigzag varint (two bytes here). The page header before the payload is 19 to 31 bytes.
+    size_t at = std::string::npos;
+    for (size_t header = 19; header <= 31 && at == std::string::npos; ++header) {
+        const auto zigzag = static_cast<uint32_t>(payload - header) * 2;
+        ASSERT_TRUE(zigzag >= 128 && zigzag < 16384);
+        at = bytes.find(
+            std::string{'\x26', static_cast<char>((zigzag & 0x7F) | 0x80), static_cast<char>(zigzag >> 7)},
+            payload
+        );
+    }
+    ASSERT_NE(at, std::string::npos);
+    bytes[at + 1] ^= 0x10;  // 8 bytes earlier or later: still inside the file
+    write_file_bytes(bytes);
+    expect_not_a_quiver_file("the value chunk of row group 1 does not start where its label chunk ends");
 }
 
 // Metadata describing another grid than the row groups hold would send every record offset astray.
@@ -983,7 +1050,7 @@ TEST_F(BinaryTempFileFixture, MetadataOfAnotherVersionIsRejected) {
 }
 
 // Files pyarrow wrote (tests/fixtures/generate_parquet.py): valid Parquet with the columns of a 3 x 2 file of
-// two labels, but not the layout a record can be read from or overwritten in.
+// two labels, but not the layout a record can be read from or overwritten in, or not written by Quiver.
 TEST_F(BinaryTempFileFixture, ForeignParquetFileIsRejected) {
     const std::vector<std::pair<std::string, std::string>> fixtures = {
         // No metadata at all
@@ -995,9 +1062,29 @@ TEST_F(BinaryTempFileFixture, ForeignParquetFileIsRejected) {
         {"parquet_resaved_statistics.parquet", "the value chunk of row group 1 carries min/max statistics"},
         // The metadata of another grid
         {"parquet_resaved_other_columns.parquet", "its columns are not the dimensions followed by 'label' and 'value'"},
+        // Raw doubles, but a data page per record: the page headers sit between the records
+        {"parquet_resaved_pages.parquet", "the value chunk of row group 1 is not a single data page"},
     };
     for (const auto& [fixture, reason] : fixtures) {
+        SCOPED_TRACE(fixture);
         fs::copy_file(SCHEMA_PATH("fixtures/" + fixture), path + ".parquet", fs::copy_options::overwrite_existing);
         expect_not_a_quiver_file(reason);
     }
+
+    // Nothing in the footer differs from a Quiver file but who wrote it (pyarrow's exact version varies)
+    fs::copy_file(
+        SCHEMA_PATH("fixtures/parquet_resaved_layout.parquet"),
+        path + ".parquet",
+        fs::copy_options::overwrite_existing
+    );
+    EXPECT_THAT(
+        [&] { BinaryFile::open_file(path, 'r'); },
+        ThrowsMessage<std::runtime_error>(AllOf(
+            StartsWith(
+                "Cannot open_file: '" + path +
+                ".parquet' is not a Quiver binary file: it was written by 'parquet-cpp-arrow version "
+            ),
+            EndsWith("', not by Quiver")
+        ))
+    );
 }

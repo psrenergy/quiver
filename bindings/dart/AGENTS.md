@@ -78,6 +78,13 @@ pubspec.yaml      # Version must match CMakeLists.txt (checked by scripts/assert
   `QUIVER_UNVERSIONED_SHARED=ON` and the asset-count check are exercised on Linux. The
   macOS/Windows paths, including the other two macOS workarounds and `appleArgs`, remain
   unexercised in CI. Dart is published by hand.
+- **The hook builds Apache Arrow too** (root `AGENTS.md`, "Build System"): the first `dart test`
+  after the cache is cleared downloads and compiles it inside the hook's build directory, which
+  took 25 minutes on a 14-core Windows machine with other suites running; later runs reuse it.
+  That directory's path is about 100 characters and Arrow's bundled Boost unpacks files 204
+  characters below it, past Windows' 260-character limit, so the hook was only shown to work with
+  long paths enabled (`LongPathsEnabled=1`); without them it is untested. The macOS hook path
+  (Xcode generator, Arrow built with Unix Makefiles and no toolchain file) has never been run.
 - **Stale native cache**: when C API struct layouts change, clear `.dart_tool/hooks_runner/` and
   `.dart_tool/lib/` to force a fresh DLL rebuild — otherwise tests run against the old layout and
   fail in confusing ways. Clear it after a **build-configuration** change too, not just an ABI

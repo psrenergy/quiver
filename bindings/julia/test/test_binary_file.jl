@@ -144,9 +144,12 @@ end
         try
             write(path * ".parquet", "sixteen bytes!!!")
             err = @test_throws Quiver.DatabaseException Quiver.Binary.open_file(path; mode = 'r')
-            @test err.value.msg ==
-                  "Cannot open_file: '$path.parquet' is not a Quiver binary file: " *
-                  "it does not start and end with the Parquet magic 'PAR1'"
+            # The rest of the message is what Arrow's Parquet reader says about the file
+            @test startswith(
+                err.value.msg,
+                "Cannot open_file: '$path.parquet' is not a Quiver binary file: it is not a valid Parquet file: ",
+            )
+            @test occursin("Parquet magic bytes not found", err.value.msg)
         finally
             cleanup_binary_file(path)
         end
