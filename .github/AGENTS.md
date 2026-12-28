@@ -18,6 +18,17 @@ before either platform's native tests. The strict check compiles the actual JS b
 | `publish-python.yml` | push/PR to master + `workflow_dispatch` | cibuildwheel on a ubuntu+ubuntu-arm+windows+macos matrix (targets in `bindings/python/AGENTS.md`); validates wheel contents and tests bundled loading before pytest; the PyPI publish job runs only on `workflow_dispatch` and requires all four platform wheels (trusted publishing, `skip-existing: true`, `environment: pypi`) |
 | `publish-js.yml` | `workflow_dispatch` | npm publish with bundled native libs (see below) |
 
+**The `build` job cross-checks the binary files against foreign Parquet readers.** On its two
+`ubuntu-24.04` legs (Release and Debug), right after `ctest`, one step runs
+`pip install --quiet pyarrow duckdb` and `python3 tests/fixtures/check_parquet.py`: `quiver_cli`
+writes three files and pyarrow and DuckDB read every row back (dimension columns, labels,
+bit-exact values, row groups, a filter on a rewritten cell). Quiver's own reader takes offsets from
+the footer and reads raw doubles, so the C++ suites pass whatever the other columns hold; this step
+is the only check of them. The script finds `build/bin/quiver_cli` itself, and system `pip` works
+for the reason given under the Codecov note below. pyarrow and duckdb are unpinned. It runs on one
+OS because the writer has no platform-specific code; locally it is
+`uv run --with pyarrow --with duckdb python tests/fixtures/check_parquet.py`.
+
 The Python publish gate quotes its required glob patterns and counts matching files in an
 array under `nullglob`. Do not use `ls` to detect missing matches: an unmatched glob disappears,
 so `ls` would list the current directory and report success.

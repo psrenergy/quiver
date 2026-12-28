@@ -23,7 +23,8 @@ scripts/                  # build-all/test-all/clean-all.bat, format.bat, tidy.b
                           # assert_version.py (check + bump), validate_wheel*.py + test-wheel-install.bat,
                           # ci/{dispatch_workflow.sh, native_s3.sh}, julia/generate_artifacts.jl
 cmake/                    # CompilerOptions.cmake, Dependencies.cmake, Platform.cmake
-docs/                     # User-facing docs: introduction, rules, attributes, migrations, time_series
+docs/                     # User-facing docs: introduction, rules, attributes, migrations, time_series,
+                          # binary_files
 assets/                   # logo.svg
 ```
 
@@ -110,6 +111,38 @@ Settled questions — don't relitigate without the user; each was decided delibe
   file-taking variants of every `quiver_expression_*`. An open decision: in Lua, `==` and `<`
   between two files, and `==` between two expressions, are always true (sol2's automatic
   `__eq`/`__lt` over the expression-returning C++ operators); this design leaves that unchanged.
+- **A binary file is one Parquet file, written and read by Quiver's own code.** `path` +
+  `.parquet` replaced the `.qvr` + `.toml` pair, so DuckDB, pyarrow, polars, pandas, Spark,
+  DataFusion and Parquet2.jl read a file directly and nothing has to travel beside it. The layout
+  is long: one row per (cell, label), label innermost, with a `required int32` column per dimension
+  (1-based, the `dims` values), `label` (string) and `value` (`required double`). The dimension and
+  label columns are dictionary-encoded, Snappy-compressed and written once; each row group's
+  `value` chunk is one PLAIN, uncompressed data page with no statistics, so its payload is
+  byte-identical to the old `.qvr` records and `write()` overwrites them in place. The metadata
+  TOML lives in the footer under the key-value key `quiver` (file version `"2"`; `validate()`
+  rejects `"1"`). Public paths stay extensionless and no C API, Julia or Lua signature changed.
+  Consequences: the dimension names `label` and `value` are reserved and names must be unique
+  ignoring ASCII case (they are column names now, and DuckDB matches columns case-insensitively);
+  open-for-read checks the footer and refuses anything `write_skeleton` would not have produced
+  (`Cannot open_file: '<path>.parquet' is not a Quiver binary file: <reason>`), which includes a
+  Quiver file another tool re-saved; the `.toml` survives only beside the CSV text form
+  (`bin_to_csv` writes `.csv` + `.toml`, `csv_to_bin` reads them); old `.qvr` files are not
+  readable and there is no converter — regenerate them (the one bridge: a `.csv` + `.toml` pair
+  `bin_to_csv` wrote before the upgrade goes through `csv_to_bin` once its `version` is `"2"`). Rejected, with what was measured: `.npy` (not self-describing, and not popular enough for the maintainer);
+  HDF5 / NetCDF / libduckdb / arrow-cpp (dependency weight — the core adds none for this); Arrow
+  IPC (stock DuckDB cannot read it, and the long layout is 1.75x the raw payload); a wide layout
+  with one column per label (a record scatters over `n_labels` buffers: 3-6x slower through mmap,
+  500-1500x through streams); statistics on `value` (after an in-place patch DuckDB and pyarrow
+  silently return wrong filter results); a nullable `value` (definition levels shift the offsets,
+  so NaN is still the null — `nullif(value, 'nan'::double)` in SQL); delta-encoded dimensions or an
+  integer label index (Parquet2.jl cannot read `DELTA_BINARY_PACKED`, the names disappear from
+  DuckDB, and it saves nothing below ~500 labels); a sidecar next to the `.parquet` (two sources of
+  truth). Known costs: Quiver owns a hand-written Parquet writer/reader, a Thrift
+  compact codec and a Snappy compressor included (`src/binary/parquet_layout.cpp`, ~950 lines), and no Quiver test decodes what it writes for the
+  columns its own reader skips (`tests/fixtures/check_parquet.py` is the pyarrow and DuckDB
+  cross-check, run by `ci.yml`'s `build` job on its `ubuntu-24.04` legs and in no local suite); a file with one giant innermost dimension and four or fewer labels is +25% to +100%
+  larger than its raw payload; NaN is still the null. Layout, row groups and validation:
+  `src/AGENTS.md` ("On-Disk Format").
 - **Lua file operations are db-scoped and sandboxed to the database directory.** Every file-touching
   Lua operation (`db:open_file`, `db:bin_to_csv`, `db:csv_to_bin`, `db:export_csv`, `db:import_csv`,
   `db:validate_migrations`, `db:read_csv`, `db:read_csv_stream`, `db:write_csv`,
@@ -122,7 +155,7 @@ Settled questions — don't relitigate without the user; each was decided delibe
   refuses two more things. One is the database file and its `-journal`/`-wal`/`-shm` (each writer
   opens with truncate, so `db:write_csv("study.db")` zeroed the live database under a host
   transaction a rollback could not undo; the file is located by SQLite's own absolute name, names
-  compare case-folded and spelled as Win32 opens them (cut at `:`, trailing dots/spaces dropped), a binary writer checks the files it creates, `path` + `.qvr`/`.toml`/`.csv`,
+  compare case-folded and spelled as Win32 opens them (cut at `:`, trailing dots/spaces dropped), a binary writer checks the files it creates (`path` + `.parquet` for `open_file`/`csv_to_bin`/`save`, `path` + `.csv` and `.toml` for `bin_to_csv`),
   and a directory named like the journal is refused too, since SQLite could then never open it). The other is any write at all when the host
   opened the database read-only: the flag is read through `friend class Sandbox` in `database.h`,
   deliberately not a public accessor that every layer would have to bind. Reads stay available.
@@ -899,9 +932,12 @@ Element().set("label", "Item 1").set("value", 42).set("tags", {"a", "b"})
 ```
 
 ### Binary & Expression Subsystems (Julia + Lua)
-`.qvr` binary file I/O with `.toml` metadata sidecars (`BinaryFile`, `bin_to_csv`/`csv_to_bin`,
-`BinaryMetadata`) and lazy arithmetic expressions over them (`Expression` DAGs with
-broadcast, aggregation, and label projection, materialized via `save()`). Exposed in Julia
+Binary file I/O (`BinaryFile`, `bin_to_csv`/`csv_to_bin`, `BinaryMetadata`) and lazy arithmetic
+expressions over the files (`Expression` DAGs with broadcast, aggregation, and label projection,
+materialized via `save()`). A binary file is one `path` + `.parquet` (paths are extensionless in
+every layer) that carries its metadata in the footer; a `.toml` exists only beside the `.csv` text
+form (`bin_to_csv` writes the pair, `csv_to_bin` reads it) — see the Parquet design decision and
+`docs/binary_files.md`. Exposed in Julia
 (FFI) and Lua (sol2). `BinaryFile` and `Expression` share the `AbstractExpression` base, so a file
 takes every expression operation and method in C++, Lua and Julia; the C API converts a file with
 `quiver_expression_from_file()`. Full reference: `src/AGENTS.md`.

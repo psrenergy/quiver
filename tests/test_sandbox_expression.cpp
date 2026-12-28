@@ -355,7 +355,7 @@ TEST_F(SandboxExpressionTest, SaveRelativeResolvesAgainstDbDir) {
         expr:save('out_rel')
         fa:close()
     )");
-    EXPECT_TRUE(fs::exists(sandbox_path / "out_rel.qvr"));
+    EXPECT_TRUE(fs::exists(sandbox_path / "out_rel.parquet"));
 }
 
 TEST_F(SandboxExpressionTest, SaveEscapeThrows) {
@@ -550,7 +550,7 @@ TEST_F(SandboxExpressionTest, AggregateParameterRejectsWrongType) {
         local agg = quiver.expression(db:open_file('expr_a', 'r')):aggregate_agents('mean', nil)
         agg:save('expr_out')
     )");
-    EXPECT_TRUE(fs::exists(sandbox_path / "expr_out.qvr"));
+    EXPECT_TRUE(fs::exists(sandbox_path / "expr_out.parquet"));
 }
 
 TEST_F(SandboxExpressionTest, OperandErrorsNameTheOperation) {
@@ -796,7 +796,7 @@ TEST_F(SandboxExpressionTest, FileSaveGuards) {
         w:write({5.0, 6.0}, {row=1, col=1})
         w:close()
     )");
-    EXPECT_FALSE(fs::exists(sandbox_path / "expr_out.qvr"));
+    EXPECT_FALSE(fs::exists(sandbox_path / "expr_out.parquet"));
 }
 
 TEST_F(SandboxExpressionTest, FileGetMetadata) {

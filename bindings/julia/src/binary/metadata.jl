@@ -28,7 +28,7 @@ const FREQUENCY_MAP = Dict(
 function Metadata(;
     initial_datetime::String = "",
     unit::String = "",
-    version::String = "1",
+    version::String = "2",
     labels::Vector{String} = String[],
     dimensions::Vector{String} = String[],
     dimension_sizes::Vector{Int64} = Int64[],

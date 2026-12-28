@@ -79,7 +79,7 @@ TEST_F(SandboxPathTest, AbsolutePathOutsideIsRejected) {
 }
 
 TEST_F(SandboxPathTest, RootItselfIsRejected) {
-    // The binary subsystem appends ".qvr" by concatenation, so the root would write "<root>.qvr" outside.
+    // The binary subsystem appends ".parquet" by concatenation, so the root would write "<root>.parquet" outside.
     quiver::Database db(db_path(), quiet());
     for (const std::string& path : {std::string("."), std::string("sub/.."), sandbox_path.string()}) {
         EXPECT_EQ(error_of(db, "open_file", path), escapes("open_file", path));

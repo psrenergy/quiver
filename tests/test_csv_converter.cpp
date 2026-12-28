@@ -27,7 +27,7 @@ protected:
     }
 
     void TearDown() override {
-        for (auto ext : {".qvr", ".toml", ".csv"}) {
+        for (auto ext : {".parquet", ".toml", ".csv"}) {
             auto full = path + ext;
             if (fs::exists(full)) {
                 fs::remove(full);
@@ -40,7 +40,7 @@ protected:
     static BinaryMetadata make_simple_metadata() {
         return BinaryMetadata::from_element(
             Element()
-                .set("version", "1")
+                .set("version", "2")
                 .set("initial_datetime", "2025-01-01T00:00:00")
                 .set("unit", "MW")
                 .set("dimensions", {"row", "col"})
@@ -52,7 +52,7 @@ protected:
     static BinaryMetadata make_time_metadata() {
         return BinaryMetadata::from_element(
             Element()
-                .set("version", "1")
+                .set("version", "2")
                 .set("initial_datetime", "2025-01-01T00:00:00")
                 .set("unit", "MW")
                 .set("dimensions", {"stage", "block"})
@@ -66,7 +66,7 @@ protected:
     static BinaryMetadata make_hourly_metadata() {
         return BinaryMetadata::from_element(
             Element()
-                .set("version", "1")
+                .set("version", "2")
                 .set("initial_datetime", "2025-01-01T00:00:00")
                 .set("unit", "MW")
                 .set("dimensions", {"day", "hour"})
@@ -206,7 +206,7 @@ TEST_F(CSVConverterFixture, NaNValuesAppearAsNull) {
 TEST_F(CSVConverterFixture, FloatPrecision) {
     auto md = BinaryMetadata::from_element(
         Element()
-            .set("version", "1")
+            .set("version", "2")
             .set("initial_datetime", "2025-01-01T00:00:00")
             .set("unit", "MW")
             .set("dimensions", {"row"})
@@ -275,7 +275,7 @@ TEST_F(CSVConverterFixture, AggregatedDateIsTheStartOfEachMonth) {
     // 2025-03-31, 2025-05-01
     auto md = BinaryMetadata::from_element(
         Element()
-            .set("version", "1")
+            .set("version", "2")
             .set("initial_datetime", "2025-01-31T00:00:00")
             .set("unit", "MW")
             .set("dimensions", {"month"})
@@ -301,7 +301,7 @@ TEST_F(CSVConverterFixture, AggregatedDatetimeKeepsANonMidnightStart) {
     // monthly step dropped the time of day), and rows advance one hour at a time to the end of January
     auto md = BinaryMetadata::from_element(
         Element()
-            .set("version", "1")
+            .set("version", "2")
             .set("initial_datetime", "2025-01-15T06:00:00")
             .set("unit", "MW")
             .set("dimensions", {"month", "hour"})
@@ -322,11 +322,48 @@ TEST_F(CSVConverterFixture, AggregatedDatetimeKeepsANonMidnightStart) {
     EXPECT_NO_THROW(csv_to_bin(path));  // re-reads the labels bin_to_csv wrote
 }
 
+// The text form of a binary file is the CSV and the .toml that carries its metadata. bin_to_csv writes
+// both, and csv_to_bin rebuilds the same file from them alone.
+TEST_F(CSVConverterFixture, BinToCsvThenCsvToBinRoundTripsThroughToml) {
+    auto md = make_time_metadata();
+    {
+        auto writer = BinaryFile::open_file(path, 'w', md);
+        writer.write({1.5, -2.25}, {{"stage", 1}, {"block", 1}});
+        writer.write({0.1, 1e300}, {{"stage", 4}, {"block", 30}});
+    }
+    EXPECT_FALSE(fs::exists(path + ".toml"));  // a binary file has no sidecar
+
+    bin_to_csv(path, true);
+    {
+        std::ifstream toml(path + ".toml");
+        EXPECT_EQ(std::string(std::istreambuf_iterator<char>(toml), {}), md.to_toml());
+    }
+
+    fs::remove(path + ".parquet");
+    csv_to_bin(path);
+
+    auto reader = BinaryFile::open_file(path, 'r');
+    EXPECT_EQ(reader.get_metadata().to_toml(), md.to_toml());
+    EXPECT_EQ(reader.read({{"stage", 1}, {"block", 1}}), (std::vector<double>{1.5, -2.25}));
+    EXPECT_EQ(reader.read({{"stage", 4}, {"block", 30}}), (std::vector<double>{0.1, 1e300}));
+    EXPECT_TRUE(std::isnan(reader.read({{"stage", 2}, {"block", 5}}, /*allow_nulls=*/true)[0]));  // never written
+}
+
+// csv_to_bin has nowhere else to take the metadata from.
+TEST_F(CSVConverterFixture, CsvToBinWithoutTomlThrows) {
+    {
+        auto writer = BinaryFile::open_file(path, 'w', make_simple_metadata());
+    }
+    bin_to_csv(path, false);
+    fs::remove(path + ".toml");
+    expect_csv_to_bin_error("Metadata file not found: " + path + ".toml");
+}
+
 // ============================================================================
 // CSVConverterCsvToBin -- Happy paths
 // ============================================================================
 
-TEST_F(CSVConverterFixture, CsvToBinCreatesQvrFile) {
+TEST_F(CSVConverterFixture, CsvToBinCreatesParquetFile) {
     auto md = make_simple_metadata();
     write_toml(md);
     // Write a minimal CSV
@@ -336,7 +373,7 @@ TEST_F(CSVConverterFixture, CsvToBinCreatesQvrFile) {
     csv += "3,1,9.0,10.0\n3,2,11.0,12.0\n";
     write_csv(csv);
     csv_to_bin(path);
-    EXPECT_TRUE(fs::exists(path + ".qvr"));
+    EXPECT_TRUE(fs::exists(path + ".parquet"));
 }
 
 TEST_F(CSVConverterFixture, CsvToBinNonTimeRoundTrip) {
@@ -366,8 +403,8 @@ TEST_F(CSVConverterFixture, CsvToBinAggregatedDatetimeWithHourly) {
         binary_file.write({42.0}, {{"day", 1}, {"hour", 1}});
     }
     bin_to_csv(path, true);  // creates CSV with datetime header
-    // Delete .qvr so csv_to_bin recreates it
-    fs::remove(path + ".qvr");
+    // Delete .parquet so csv_to_bin recreates it
+    fs::remove(path + ".parquet");
     csv_to_bin(path);
 
     auto reader = BinaryFile::open_file(path, 'r');
@@ -382,7 +419,7 @@ TEST_F(CSVConverterFixture, CsvToBinAggregatedDateWithoutHourly) {
         binary_file.write({10.0, 20.0}, {{"stage", 1}, {"block", 1}});
     }
     bin_to_csv(path, true);
-    fs::remove(path + ".qvr");
+    fs::remove(path + ".parquet");
     csv_to_bin(path);
 
     auto reader = BinaryFile::open_file(path, 'r');
@@ -398,7 +435,7 @@ TEST_F(CSVConverterFixture, CsvToBinNonAggregatedTimeDimensions) {
         binary_file.write({5.0, 6.0}, {{"stage", 1}, {"block", 1}});
     }
     bin_to_csv(path, false);  // non-aggregated
-    fs::remove(path + ".qvr");
+    fs::remove(path + ".parquet");
     csv_to_bin(path);
 
     auto reader = BinaryFile::open_file(path, 'r');
@@ -537,7 +574,7 @@ TEST_F(CSVConverterFixture, BinToCsvToBinWithoutHourly) {
         binary_file.write({300.0, 400.0}, {{"stage", 2}, {"block", 15}});
     }
     bin_to_csv(path, true);
-    fs::remove(path + ".qvr");
+    fs::remove(path + ".parquet");
     csv_to_bin(path);
 
     auto reader = BinaryFile::open_file(path, 'r');
@@ -558,7 +595,7 @@ TEST_F(CSVConverterFixture, CsvToBinToCsvWithoutHourly) {
     bin_to_csv(path, true);
     auto csv1 = read_csv();
 
-    fs::remove(path + ".qvr");
+    fs::remove(path + ".parquet");
     csv_to_bin(path);
     fs::remove(path + ".csv");
     bin_to_csv(path, true);
@@ -590,7 +627,7 @@ TEST_F(CSVConverterFixture, BinToCsvToBinWithHourly) {
     }
     EXPECT_TRUE(has_time_component);
 
-    fs::remove(path + ".qvr");
+    fs::remove(path + ".parquet");
     csv_to_bin(path);
 
     auto reader = BinaryFile::open_file(path, 'r');
@@ -607,7 +644,7 @@ TEST_F(CSVConverterFixture, CsvToBinToCsvWithHourly) {
     bin_to_csv(path, true);
     auto csv1 = read_csv();
 
-    fs::remove(path + ".qvr");
+    fs::remove(path + ".parquet");
     csv_to_bin(path);
     fs::remove(path + ".csv");
     bin_to_csv(path, true);
@@ -628,7 +665,7 @@ TEST_F(CSVConverterFixture, RoundTripWithNullValues) {
     ASSERT_GE(lines.size(), 2u);
     EXPECT_NE(lines[1].find("null"), std::string::npos);
 
-    fs::remove(path + ".qvr");
+    fs::remove(path + ".parquet");
     csv_to_bin(path);
 
     auto reader = BinaryFile::open_file(path, 'r');
@@ -645,7 +682,7 @@ TEST_F(CSVConverterFixture, RoundTripIsLossless) {
     const std::vector<double> values = {1.23456789, 0.1 + 0.2, 1234567.89, -2.5e300, 1e-310};
     auto md = BinaryMetadata::from_element(
         Element()
-            .set("version", "1")
+            .set("version", "2")
             .set("initial_datetime", "2025-01-01T00:00:00")
             .set("unit", "MW")
             .set("dimensions", {"row"})
@@ -659,7 +696,7 @@ TEST_F(CSVConverterFixture, RoundTripIsLossless) {
         }
     }
     bin_to_csv(path);
-    fs::remove(path + ".qvr");
+    fs::remove(path + ".parquet");
     csv_to_bin(path);
 
     auto reader = BinaryFile::open_file(path, 'r');
@@ -698,7 +735,7 @@ TEST_F(CSVConverterFixture, DecimalCommaLocaleReadsWrittenFloats) {
     auto lines = csv_lines();
     ASSERT_GE(lines.size(), 2u);
     EXPECT_EQ(lines[1], "1,1,1.5,0.30000000000000004");
-    fs::remove(path + ".qvr");
+    fs::remove(path + ".parquet");
     csv_to_bin(path);
 
     auto reader = BinaryFile::open_file(path, 'r');
@@ -719,7 +756,7 @@ TEST_F(CSVConverterFixture, AggregatedAndNonAggregatedProduceSameBinary) {
         binary_file.write({3.0, 4.0}, {{"stage", 1}, {"block", 5}});
     }
     bin_to_csv(path, true);
-    fs::remove(path + ".qvr");
+    fs::remove(path + ".parquet");
     csv_to_bin(path);
     {
         auto reader = BinaryFile::open_file(path, 'r');
@@ -728,7 +765,7 @@ TEST_F(CSVConverterFixture, AggregatedAndNonAggregatedProduceSameBinary) {
     }
 
     // Reset
-    fs::remove(path + ".qvr");
+    fs::remove(path + ".parquet");
     fs::remove(path + ".csv");
 
     // Non-aggregated round-trip
@@ -738,7 +775,7 @@ TEST_F(CSVConverterFixture, AggregatedAndNonAggregatedProduceSameBinary) {
         binary_file.write({3.0, 4.0}, {{"stage", 1}, {"block", 5}});
     }
     bin_to_csv(path, false);
-    fs::remove(path + ".qvr");
+    fs::remove(path + ".parquet");
     csv_to_bin(path);
     {
         auto reader = BinaryFile::open_file(path, 'r');
@@ -755,7 +792,7 @@ TEST_F(CSVConverterFixture, AggregatedAndNonAggregatedProduceSameBinary) {
 TEST_F(CSVConverterFixture, RoundTripMixedTimeAndNonTime) {
     auto md = BinaryMetadata::from_element(
         Element()
-            .set("version", "1")
+            .set("version", "2")
             .set("initial_datetime", "2025-01-01T00:00:00")
             .set("unit", "MW")
             .set("dimensions", {"month", "scenario", "day"})
@@ -770,7 +807,7 @@ TEST_F(CSVConverterFixture, RoundTripMixedTimeAndNonTime) {
         binary_file.write({77.0}, {{"month", 2}, {"scenario", 2}, {"day", 15}});
     }
     bin_to_csv(path, true);
-    fs::remove(path + ".qvr");
+    fs::remove(path + ".parquet");
     csv_to_bin(path);
 
     auto reader = BinaryFile::open_file(path, 'r');
@@ -790,7 +827,7 @@ TEST_F(CSVConverterFixture, ValidateHeaderCorrect) {
     }
     bin_to_csv(path);
     // If we can convert back, header was valid
-    fs::remove(path + ".qvr");
+    fs::remove(path + ".parquet");
     EXPECT_NO_THROW(csv_to_bin(path));
 }
 

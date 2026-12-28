@@ -45,6 +45,7 @@ set(QUIVER_SOURCES
     binary/iteration.cpp
     binary/csv_converter.cpp
     binary/binary_metadata.cpp
+    binary/parquet_layout.cpp
     binary/time_properties.cpp
     expression/expression.cpp
     expression/expression_file.cpp
@@ -56,6 +57,11 @@ set(QUIVER_SOURCES
     expression/expression_aggregate_agents.cpp
     expression/expression_select_agents.cpp
     expression/expression_rename_agents.cpp
+)
+
+# The Parquet footer's created_by names the library version
+set_source_files_properties(binary/parquet_layout.cpp PROPERTIES
+    COMPILE_DEFINITIONS QUIVER_VERSION="${PROJECT_VERSION}"
 )
 
 # Build type

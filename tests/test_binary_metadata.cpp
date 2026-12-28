@@ -20,7 +20,7 @@ using testing::ThrowsMessage;
 
 static std::string make_valid_toml() {
     return R"(
-version = "1"
+version = "2"
 dimensions = ["stage", "block"]
 dimension_sizes = [4, 31]
 time_dimensions = ["stage", "block"]
@@ -33,7 +33,7 @@ labels = ["plant_1", "plant_2"]
 
 static Element make_valid_element() {
     return Element()
-        .set("version", "1")
+        .set("version", "2")
         .set("initial_datetime", "2025-01-01T00:00:00")
         .set("unit", "MW")
         .set("dimensions", {"stage", "block"})
@@ -62,7 +62,7 @@ static std::string valid_toml_without(const std::string& key) {
 
 TEST(BinaryMetadataFromTomlContent, AllFieldsPopulated) {
     auto md = BinaryMetadata::from_toml_content(make_valid_toml());
-    EXPECT_EQ(md.version, "1");
+    EXPECT_EQ(md.version, "2");
     EXPECT_EQ(md.unit, "MW");
     EXPECT_EQ(md.labels.size(), 2u);
     EXPECT_EQ(md.labels[0], "plant_1");
@@ -103,7 +103,7 @@ TEST(BinaryMetadataFromTomlContent, InitialValuesJan1st) {
 
 TEST(BinaryMetadataFromTomlContent, InitialValuesNonJan1st) {
     std::string toml = R"(
-version = "1"
+version = "2"
 dimensions = ["stage", "block"]
 dimension_sizes = [4, 31]
 time_dimensions = ["stage", "block"]
@@ -119,7 +119,7 @@ labels = ["val"]
 
 TEST(BinaryMetadataFromTomlContent, InitialValuesHourlyOffset) {
     std::string toml = R"(
-version = "1"
+version = "2"
 dimensions = ["month", "day", "hour"]
 dimension_sizes = [12, 31, 24]
 time_dimensions = ["month", "day", "hour"]
@@ -138,7 +138,7 @@ TEST(BinaryMetadataFromTomlContent, InitialValuesUnderWeeklyCountFromInitialDate
     // Saturday 2025-03-15 was day 4 of a week counted from January 1. A week now starts on the day of
     // initial_datetime, so the day starts at 1 and the hour at hour-of-day + 1.
     auto daily = BinaryMetadata::from_toml_content(R"(
-version = "1"
+version = "2"
 dimensions = ["week", "day"]
 dimension_sizes = [60, 7]
 time_dimensions = ["week", "day"]
@@ -150,7 +150,7 @@ labels = ["val"]
     EXPECT_EQ(daily.dimensions[1].time->initial_value, 1);
 
     auto hourly = BinaryMetadata::from_toml_content(R"(
-version = "1"
+version = "2"
 dimensions = ["week", "hour"]
 dimension_sizes = [60, 168]
 time_dimensions = ["week", "hour"]
@@ -175,7 +175,7 @@ TEST(BinaryMetadataDeriveInitialValues, RecomputesFromCurrentInitialDatetime) {
 
 TEST(BinaryMetadataFromTomlContent, MixedTimeAndNonTime) {
     std::string toml = R"(
-version = "1"
+version = "2"
 dimensions = ["stage", "scenario", "block"]
 dimension_sizes = [4, 3, 31]
 time_dimensions = ["stage", "block"]
@@ -197,7 +197,7 @@ labels = ["val"]
 
 TEST(BinaryMetadataFromTomlContent, ErrorTimeDimensionNotInDimensions) {
     std::string toml = R"(
-version = "1"
+version = "2"
 dimensions = ["stage", "block"]
 dimension_sizes = [4, 31]
 time_dimensions = ["stage", "nonexistent"]
@@ -216,7 +216,7 @@ labels = ["val"]
 
 TEST(BinaryMetadataFromTomlContent, ErrorTimeDimensionsOutOfOrder) {
     std::string toml = R"(
-version = "1"
+version = "2"
 dimensions = ["stage", "block"]
 dimension_sizes = [4, 31]
 time_dimensions = ["block", "stage"]
@@ -235,7 +235,7 @@ labels = ["val"]
 
 TEST(BinaryMetadataFromTomlContent, ErrorUnknownFrequency) {
     std::string toml = R"(
-version = "1"
+version = "2"
 dimensions = ["stage"]
 dimension_sizes = [4]
 time_dimensions = ["stage"]
@@ -252,7 +252,7 @@ labels = ["val"]
 
 TEST(BinaryMetadataFromTomlContent, ErrorInvalidInitialDatetime) {
     std::string toml = R"(
-version = "1"
+version = "2"
 dimensions = ["row"]
 dimension_sizes = [3]
 time_dimensions = []
@@ -271,7 +271,7 @@ TEST(BinaryMetadataFromTomlContent, InvalidFrequencyLayoutReportsTheValidatorMes
     // validate() runs before the initial values are computed, so an inner yearly dimension or a repeated frequency
     // gets the validator's message instead of an std::logic_error from the initial-value calculation
     auto toml_with = [](const std::string& frequencies) {
-        return "version = \"1\"\ndimensions = [\"a\", \"b\"]\ndimension_sizes = [12, 31]\n"
+        return "version = \"2\"\ndimensions = [\"a\", \"b\"]\ndimension_sizes = [12, 31]\n"
                "time_dimensions = [\"a\", \"b\"]\nfrequencies = " +
                frequencies + "\ninitial_datetime = \"2025-01-01T00:00:00\"\nunit = \"MW\"\nlabels = [\"val\"]\n";
     };
@@ -295,7 +295,7 @@ TEST(BinaryMetadataFromTomlContent, InvalidFrequencyLayoutReportsTheValidatorMes
 
 TEST(BinaryMetadataFromTomlContent, NoTimeDimensions) {
     std::string toml = R"(
-version = "1"
+version = "2"
 dimensions = ["row", "col"]
 dimension_sizes = [3, 2]
 time_dimensions = []
@@ -312,7 +312,7 @@ labels = ["val"]
 
 TEST(BinaryMetadataFromTomlContent, DimensionSizesCountMismatchThrows) {
     std::string toml = R"(
-version = "1"
+version = "2"
 dimensions = ["stage", "block"]
 dimension_sizes = [12]
 initial_datetime = "2025-01-01T00:00:00"
@@ -329,7 +329,7 @@ labels = ["val"]
 
 TEST(BinaryMetadataFromTomlContent, FrequenciesCountMismatchThrows) {
     std::string toml = R"(
-version = "1"
+version = "2"
 dimensions = ["stage", "block"]
 dimension_sizes = [4, 31]
 time_dimensions = ["stage", "block"]
@@ -350,7 +350,7 @@ labels = ["val"]
 // frequencies by a running count read frequencies[1]; now validate() reports the duplicate.
 TEST(BinaryMetadataFromTomlContent, RepeatedTimeDimensionNameStaysInBounds) {
     std::string toml = R"(
-version = "1"
+version = "2"
 dimensions = ["a", "a"]
 dimension_sizes = [12, 12]
 time_dimensions = ["a"]
@@ -367,7 +367,7 @@ labels = ["val"]
 
 TEST(BinaryMetadataFromTomlContent, WrongTypedArrayEntryThrows) {
     std::string strings = R"(
-version = "1"
+version = "2"
 dimensions = ["row", 2]
 dimension_sizes = [3, 2]
 initial_datetime = "2025-01-01T00:00:00"
@@ -382,7 +382,7 @@ labels = ["val"]
     );
 
     std::string integers = R"(
-version = "1"
+version = "2"
 dimensions = ["row", "col"]
 dimension_sizes = [3, "2"]
 initial_datetime = "2025-01-01T00:00:00"
@@ -399,7 +399,7 @@ labels = ["val"]
 
 TEST(BinaryMetadataFromTomlContent, NonArrayValueThrows) {
     std::string toml = R"(
-version = "1"
+version = "2"
 dimensions = ["stage"]
 dimension_sizes = [12]
 time_dimensions = "stage"
@@ -436,7 +436,7 @@ TEST(BinaryMetadataFromTomlContent, NonStringKeyNamesTheKey) {
 // reported by the count check or validate().
 TEST(BinaryMetadataFromTomlContent, AbsentArrayReadsAsEmpty) {
     std::string no_time_keys = R"(
-version = "1"
+version = "2"
 dimensions = ["row", "col"]
 dimension_sizes = [3, 2]
 initial_datetime = "2025-01-01T00:00:00"
@@ -464,7 +464,7 @@ labels = ["val"]
 
 TEST(BinaryMetadataFromElement, ValidWithTimeDimensions) {
     auto md = BinaryMetadata::from_element(make_valid_element());
-    EXPECT_EQ(md.version, "1");
+    EXPECT_EQ(md.version, "2");
     EXPECT_EQ(md.unit, "MW");
     EXPECT_EQ(md.labels.size(), 2u);
     EXPECT_EQ(md.dimensions.size(), 2u);
@@ -484,7 +484,7 @@ TEST(BinaryMetadataFromElement, ValidWithTimeDimensions) {
 TEST(BinaryMetadataFromElement, ValidWithoutTimeDimensions) {
     auto md = BinaryMetadata::from_element(
         Element()
-            .set("version", "1")
+            .set("version", "2")
             .set("initial_datetime", "2025-01-01T00:00:00")
             .set("unit", "MW")
             .set("dimensions", {"row", "col"})
@@ -499,7 +499,7 @@ TEST(BinaryMetadataFromElement, ValidWithoutTimeDimensions) {
 TEST(BinaryMetadataFromElement, MixedTimeAndNonTime) {
     auto md = BinaryMetadata::from_element(
         Element()
-            .set("version", "1")
+            .set("version", "2")
             .set("initial_datetime", "2025-01-01T00:00:00")
             .set("unit", "MW")
             .set("dimensions", {"stage", "scenario", "block"})
@@ -556,7 +556,7 @@ TEST(BinaryMetadataFromElement, MissingUnit) {
     EXPECT_THROW(
         BinaryMetadata::from_element(
             Element()
-                .set("version", "1")
+                .set("version", "2")
                 .set("initial_datetime", "2025-01-01T00:00:00")
                 .set("dimensions", {"row"})
                 .set("dimension_sizes", {3})
@@ -570,7 +570,7 @@ TEST(BinaryMetadataFromElement, MissingInitialDatetime) {
     EXPECT_THROW(
         BinaryMetadata::from_element(
             Element()
-                .set("version", "1")
+                .set("version", "2")
                 .set("unit", "MW")
                 .set("dimensions", {"row"})
                 .set("dimension_sizes", {3})
@@ -584,7 +584,7 @@ TEST(BinaryMetadataFromElement, MissingDimensions) {
     EXPECT_THROW(
         BinaryMetadata::from_element(
             Element()
-                .set("version", "1")
+                .set("version", "2")
                 .set("initial_datetime", "2025-01-01T00:00:00")
                 .set("unit", "MW")
                 .set("dimension_sizes", {3})
@@ -598,7 +598,7 @@ TEST(BinaryMetadataFromElement, MissingDimensionSizes) {
     EXPECT_THROW(
         BinaryMetadata::from_element(
             Element()
-                .set("version", "1")
+                .set("version", "2")
                 .set("initial_datetime", "2025-01-01T00:00:00")
                 .set("unit", "MW")
                 .set("dimensions", {"row"})
@@ -612,7 +612,7 @@ TEST(BinaryMetadataFromElement, MissingLabels) {
     EXPECT_THROW(
         BinaryMetadata::from_element(
             Element()
-                .set("version", "1")
+                .set("version", "2")
                 .set("initial_datetime", "2025-01-01T00:00:00")
                 .set("unit", "MW")
                 .set("dimensions", {"row"})
@@ -641,7 +641,7 @@ TEST(BinaryMetadataFromElement, DimensionsMustBeStrings) {
     EXPECT_THROW(
         BinaryMetadata::from_element(
             Element()
-                .set("version", "1")
+                .set("version", "2")
                 .set("initial_datetime", "2025-01-01T00:00:00")
                 .set("unit", "MW")
                 .set("dimensions", std::vector<int64_t>{1, 2})
@@ -656,7 +656,7 @@ TEST(BinaryMetadataFromElement, DimensionSizesMustBeIntegers) {
     EXPECT_THROW(
         BinaryMetadata::from_element(
             Element()
-                .set("version", "1")
+                .set("version", "2")
                 .set("initial_datetime", "2025-01-01T00:00:00")
                 .set("unit", "MW")
                 .set("dimensions", {"row"})
@@ -672,7 +672,7 @@ TEST(BinaryMetadataFromElement, DimensionSizesCountMismatchThrows) {
         [] {
             BinaryMetadata::from_element(
                 Element()
-                    .set("version", "1")
+                    .set("version", "2")
                     .set("initial_datetime", "2025-01-01T00:00:00")
                     .set("unit", "MW")
                     .set("dimensions", {"stage", "block"})
@@ -691,7 +691,7 @@ TEST(BinaryMetadataFromElement, FrequenciesCountMismatchThrows) {
         [] {
             BinaryMetadata::from_element(
                 Element()
-                    .set("version", "1")
+                    .set("version", "2")
                     .set("initial_datetime", "2025-01-01T00:00:00")
                     .set("unit", "MW")
                     .set("dimensions", {"stage"})
@@ -712,7 +712,7 @@ TEST(BinaryMetadataFromElement, ErrorsNameFromElement) {
         [] {
             BinaryMetadata::from_element(
                 Element()
-                    .set("version", "1")
+                    .set("version", "2")
                     .set("initial_datetime", "2025-01-01T00:00:00")
                     .set("unit", "MW")
                     .set("dimensions", {"stage"})
@@ -727,10 +727,11 @@ TEST(BinaryMetadataFromElement, ErrorsNameFromElement) {
 }
 
 TEST(BinaryMetadataFromElement, InvalidVersionPropagatesValidation) {
+    // "1" was the version of the .qvr/.toml pair this format replaced
     EXPECT_THROW(
         BinaryMetadata::from_element(
             Element()
-                .set("version", "2")
+                .set("version", "1")
                 .set("initial_datetime", "2025-01-01T00:00:00")
                 .set("unit", "MW")
                 .set("dimensions", {"row"})
@@ -800,7 +801,7 @@ TEST(BinaryMetadataValidate, ValidMetadataPasses) {
 
 TEST(BinaryMetadataValidate, WrongVersion) {
     BinaryMetadata md;
-    md.version = "2";
+    md.version = "1";
     md.unit = "MW";
     md.labels = {"val"};
     md.dimensions = {{"row", 3, std::nullopt}};
@@ -818,7 +819,7 @@ TEST(BinaryMetadataValidate, EmptyVersion) {
 
 TEST(BinaryMetadataValidate, EmptyDimensions) {
     BinaryMetadata md;
-    md.version = "1";
+    md.version = "2";
     md.unit = "MW";
     md.labels = {"val"};
     md.dimensions = {};
@@ -827,7 +828,7 @@ TEST(BinaryMetadataValidate, EmptyDimensions) {
 
 TEST(BinaryMetadataValidate, EmptyLabels) {
     BinaryMetadata md;
-    md.version = "1";
+    md.version = "2";
     md.unit = "MW";
     md.labels = {};
     md.dimensions = {{"row", 3, std::nullopt}};
@@ -836,7 +837,7 @@ TEST(BinaryMetadataValidate, EmptyLabels) {
 
 TEST(BinaryMetadataValidate, ZeroDimensionSize) {
     BinaryMetadata md;
-    md.version = "1";
+    md.version = "2";
     md.unit = "MW";
     md.labels = {"val"};
     md.dimensions = {{"row", 0, std::nullopt}};
@@ -845,7 +846,7 @@ TEST(BinaryMetadataValidate, ZeroDimensionSize) {
 
 TEST(BinaryMetadataValidate, NegativeDimensionSize) {
     BinaryMetadata md;
-    md.version = "1";
+    md.version = "2";
     md.unit = "MW";
     md.labels = {"val"};
     md.dimensions = {{"row", -1, std::nullopt}};
@@ -854,20 +855,140 @@ TEST(BinaryMetadataValidate, NegativeDimensionSize) {
 
 TEST(BinaryMetadataValidate, DuplicateDimensionNames) {
     BinaryMetadata md;
-    md.version = "1";
+    md.version = "2";
     md.unit = "MW";
     md.labels = {"val"};
     md.dimensions = {{"row", 3, std::nullopt}, {"row", 2, std::nullopt}};
     EXPECT_THROW(md.validate(), std::runtime_error);
 }
 
+// A dimension is a column of the Parquet file, which already has a `label` and a `value` column.
+TEST(BinaryMetadataValidate, ReservedDimensionNames) {
+    // In any case: a reader that ignores case (DuckDB) would rename the real column and answer
+    // `select value` with the dimension.
+    for (const std::string name : {"label", "value", "Label", "VALUE"}) {
+        BinaryMetadata md;
+        md.version = "2";
+        md.unit = "MW";
+        md.labels = {"val"};
+        md.dimensions = {{"row", 3, std::nullopt}, {name, 2, std::nullopt}};
+        EXPECT_THAT(
+            [&] { md.validate(); },
+            ThrowsMessage<std::runtime_error>(
+                "Cannot validate: dimension name '" + name + "' is reserved for the file's column of that name"
+            )
+        );
+    }
+
+    // Only the whole names are taken, and only for dimensions: a label may be called either
+    BinaryMetadata md;
+    md.version = "2";
+    md.unit = "MW";
+    md.labels = {"label", "value"};
+    md.dimensions = {{"labels", 3, std::nullopt}, {"values", 2, std::nullopt}};
+    EXPECT_NO_THROW(md.validate());
+}
+
+// Two columns whose names differ only in case are one column to a reader that ignores case.
+TEST(BinaryMetadataValidate, DimensionNamesDifferingOnlyInCase) {
+    BinaryMetadata md;
+    md.version = "2";
+    md.unit = "MW";
+    md.labels = {"val"};
+    md.dimensions = {{"Stage", 3, std::nullopt}, {"stage", 2, std::nullopt}};
+    EXPECT_THAT(
+        [&] { md.validate(); },
+        ThrowsMessage<std::runtime_error>(
+            "Dimension names must be unique, duplicate: 'Stage' ('stage' differs only in case)"
+        )
+    );
+}
+
+TEST(BinaryMetadataValidate, EmptyDimensionName) {
+    BinaryMetadata md;
+    md.version = "2";
+    md.unit = "MW";
+    md.labels = {"val"};
+    md.dimensions = {{"row", 3, std::nullopt}, {"", 2, std::nullopt}};
+    EXPECT_THAT(
+        [&] { md.validate(); },
+        ThrowsMessage<std::runtime_error>("Cannot validate: dimension at index 1 has an empty name")
+    );
+}
+
+// Each size fits an INT32, their product does not fit the int64 every record offset is computed in: it
+// wrapped to 0, which divided by zero on write and passed an empty file on read.
+TEST(BinaryMetadataValidate, GridLargerThanInt64) {
+    BinaryMetadata md;
+    md.version = "2";
+    md.unit = "MW";
+    md.labels = {"val"};
+    md.dimensions = {
+        {"a", 65536, std::nullopt},
+        {"b", 65536, std::nullopt},
+        {"c", 65536, std::nullopt},
+        {"d", 65536, std::nullopt},
+    };
+    EXPECT_THAT(
+        [&] { md.validate(); },
+        ThrowsMessage<std::runtime_error>(
+            "Cannot validate: the grid of the dimension sizes and 1 labels exceeds the largest file size, "
+            "9223372036854775807 bytes"
+        )
+    );
+
+    // 2^60 values of 8 bytes are one byte past the limit, 2^59 fit
+    md.dimensions = {{"a", 1 << 30, std::nullopt}, {"b", 1 << 30, std::nullopt}};
+    EXPECT_THROW(md.validate(), std::runtime_error);
+    md.dimensions = {{"a", 1 << 30, std::nullopt}, {"b", 1 << 29, std::nullopt}};
+    EXPECT_NO_THROW(md.validate());
+}
+
+TEST(BinaryMetadataValidate, ReservedDimensionNameRejectedByFactories) {
+    EXPECT_THAT(
+        [] {
+            BinaryMetadata::from_element(
+                Element()
+                    .set("version", "2")
+                    .set("initial_datetime", "2025-01-01T00:00:00")
+                    .set("unit", "MW")
+                    .set("dimensions", {"row", "value"})
+                    .set("dimension_sizes", {3, 2})
+                    .set("labels", {"val"})
+            );
+        },
+        ThrowsMessage<std::runtime_error>(HasSubstr("dimension name 'value' is reserved"))
+    );
+}
+
+// A dimension is stored as an INT32 column.
+TEST(BinaryMetadataValidate, DimensionSizeAboveInt32) {
+    BinaryMetadata md;
+    md.version = "2";
+    md.unit = "MW";
+    md.labels = {"val"};
+    md.dimensions = {{"row", int64_t{2147483647}, std::nullopt}};
+    EXPECT_NO_THROW(md.validate());
+
+    md.dimensions = {{"row", int64_t{2147483648}, std::nullopt}};
+    EXPECT_THAT(
+        [&] { md.validate(); },
+        ThrowsMessage<std::runtime_error>(
+            "Cannot validate: dimension 'row' has size 2147483648, the maximum is 2147483647"
+        )
+    );
+}
+
 TEST(BinaryMetadataValidate, DuplicateLabels) {
     BinaryMetadata md;
-    md.version = "1";
+    md.version = "2";
     md.unit = "MW";
-    md.labels = {"val", "val"};
+    md.labels = {"val", "other", "val"};
     md.dimensions = {{"row", 3, std::nullopt}};
-    EXPECT_THROW(md.validate(), std::runtime_error);
+    EXPECT_THAT(
+        [&] { md.validate(); },
+        ThrowsMessage<std::runtime_error>("Label names must be unique, duplicate: 'val'")
+    );
 }
 
 // ============================================================================
@@ -876,7 +997,7 @@ TEST(BinaryMetadataValidate, DuplicateLabels) {
 
 TEST(BinaryMetadataValidateTimeDimensions, ZeroTimeDimsSkipsValidation) {
     BinaryMetadata md;
-    md.version = "1";
+    md.version = "2";
     md.unit = "MW";
     md.labels = {"val"};
     md.dimensions = {{"row", 3, std::nullopt}};
@@ -885,7 +1006,7 @@ TEST(BinaryMetadataValidateTimeDimensions, ZeroTimeDimsSkipsValidation) {
 
 TEST(BinaryMetadataValidateTimeDimensions, DuplicateFrequencies) {
     BinaryMetadata md;
-    md.version = "1";
+    md.version = "2";
     md.unit = "MW";
     md.labels = {"val"};
     TimeProperties t1{TimeFrequency::Monthly, 1, -1};
@@ -896,7 +1017,7 @@ TEST(BinaryMetadataValidateTimeDimensions, DuplicateFrequencies) {
 
 TEST(BinaryMetadataValidateTimeDimensions, WrongFrequencyOrder) {
     BinaryMetadata md;
-    md.version = "1";
+    md.version = "2";
     md.unit = "MW";
     md.labels = {"val"};
     TimeProperties t1{TimeFrequency::Daily, 1, -1};
@@ -907,7 +1028,7 @@ TEST(BinaryMetadataValidateTimeDimensions, WrongFrequencyOrder) {
 
 TEST(BinaryMetadataValidateTimeDimensions, WeeklyNotFirst) {
     BinaryMetadata md;
-    md.version = "1";
+    md.version = "2";
     md.unit = "MW";
     md.labels = {"val"};
     TimeProperties t1{TimeFrequency::Monthly, 1, -1};
@@ -923,7 +1044,7 @@ TEST(BinaryMetadataValidateTimeDimensions, ValidMonthlyDaily) {
 
 TEST(BinaryMetadataValidateTimeDimensions, ValidYearlyMonthlyDailyHourly) {
     std::string toml = R"(
-version = "1"
+version = "2"
 dimensions = ["year", "month", "day", "hour"]
 dimension_sizes = [3, 12, 31, 24]
 time_dimensions = ["year", "month", "day", "hour"]
@@ -938,7 +1059,7 @@ labels = ["val"]
 
 TEST(BinaryMetadataValidateTimeDimensions, ValidWeeklyAlone) {
     std::string toml = R"(
-version = "1"
+version = "2"
 dimensions = ["week"]
 dimension_sizes = [52]
 time_dimensions = ["week"]
@@ -963,7 +1084,7 @@ static BinaryMetadata make_time_pair(
     int64_t child_size
 ) {
     BinaryMetadata md;
-    md.version = "1";
+    md.version = "2";
     md.unit = "MW";
     md.labels = {"val"};
     TimeProperties tp{parent_freq, 1, -1};
@@ -1126,7 +1247,7 @@ TEST(BinaryMetadataValidateTimeDimensionSizes, MonthlyUnderYearlyAboveMax) {
 // --- Outermost has no size constraint ---
 TEST(BinaryMetadataValidateTimeDimensionSizes, OutermostHasNoSizeConstraint) {
     BinaryMetadata md;
-    md.version = "1";
+    md.version = "2";
     md.unit = "MW";
     md.labels = {"val"};
     TimeProperties tp{TimeFrequency::Yearly, 1, -1};

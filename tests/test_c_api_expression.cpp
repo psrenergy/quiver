@@ -34,7 +34,7 @@ protected:
 
     void cleanup() {
         for (const auto& p : {path_a, path_b, path_c, path_out}) {
-            for (auto ext : {".qvr", ".toml"}) {
+            for (auto ext : {".parquet", ".toml"}) {
                 auto full = p + ext;
                 if (fs::exists(full)) {
                     fs::remove(full);
@@ -58,7 +58,7 @@ protected:
     ) {
         quiver_element_t* el = nullptr;
         quiver_element_create(&el);
-        quiver_element_set_string(el, "version", "1");
+        quiver_element_set_string(el, "version", "2");
         quiver_element_set_string(el, "initial_datetime", "2025-01-01T00:00:00");
         quiver_element_set_string(el, "unit", unit);
         const char* dims[] = {"row", "col"};
@@ -153,7 +153,7 @@ protected:
     ) {
         quiver_element_t* el = nullptr;
         quiver_element_create(&el);
-        quiver_element_set_string(el, "version", "1");
+        quiver_element_set_string(el, "version", "2");
         quiver_element_set_string(el, "initial_datetime", initial_datetime);
         quiver_element_set_string(el, "unit", unit);
         quiver_element_set_array_string(
@@ -325,7 +325,7 @@ TEST_F(ExpressionCApiFixture, SaveOpenedTwiceProducesSameOutput) {
         EXPECT_DOUBLE_EQ(v1[i], v2[i]);
     }
 
-    for (auto ext : {".qvr", ".toml"}) {
+    for (auto ext : {".parquet", ".toml"}) {
         auto full = path_out2 + ext;
         if (fs::exists(full)) {
             fs::remove(full);
@@ -719,24 +719,20 @@ TEST_F(ExpressionCApiFixture, SingleLabelOperandsWithDifferentNamesBroadcast) {
 TEST_F(ExpressionCApiFixture, SelfSaveCollisionReturnsError) {
     write_fixture(path_a, [](int, int, int) { return 42.0; });
 
-    auto qvr_path = path_a + ".qvr";
-    auto size_before = fs::file_size(qvr_path);
-    std::ifstream in_before(qvr_path, std::ios::binary);
-    std::vector<char> head_before(64);
-    in_before.read(head_before.data(), 64);
-    in_before.close();
+    // All of the file's bytes: a re-created file has the same size and the same leading bytes (the
+    // dimension columns), only its values turn to NaN.
+    auto read_bytes = [&] {
+        std::ifstream in(path_a + ".parquet", std::ios::binary);
+        return std::string(std::istreambuf_iterator<char>(in), {});
+    };
+    const auto bytes_before = read_bytes();
+    ASSERT_FALSE(bytes_before.empty());
 
     auto* e = expr_from_file(path_a);
     EXPECT_EQ(quiver_expression_save(e, path_a.c_str()), QUIVER_ERROR);
     quiver_expression_close(e);
 
-    auto size_after = fs::file_size(qvr_path);
-    std::ifstream in_after(qvr_path, std::ios::binary);
-    std::vector<char> head_after(64);
-    in_after.read(head_after.data(), 64);
-
-    EXPECT_EQ(size_before, size_after);
-    EXPECT_EQ(head_before, head_after);
+    EXPECT_EQ(bytes_before, read_bytes());
 }
 
 // ============================================================================

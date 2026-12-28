@@ -1,3 +1,6 @@
+#include "test_utils.h"
+
+#include <gmock/gmock.h>
 #include <gtest/gtest.h>
 #include <quiver/binary/binary_file.h>
 #include <quiver/binary/binary_metadata.h>
@@ -6,7 +9,10 @@
 
 #include <chrono>
 #include <cmath>
+#include <cstdint>
 #include <filesystem>
+#include <fstream>
+#include <iterator>
 #include <limits>
 #include <optional>
 #include <string>
@@ -14,6 +20,8 @@
 #include <vector>
 
 using namespace quiver;
+using testing::HasSubstr;
+using testing::ThrowsMessage;
 namespace fs = std::filesystem;
 
 // ============================================================================
@@ -27,7 +35,7 @@ protected:
     }
 
     void TearDown() override {
-        for (auto ext : {".qvr", ".toml", ".csv"}) {
+        for (auto ext : {".parquet", ".toml", ".csv"}) {
             auto full = path + ext;
             if (fs::exists(full)) {
                 fs::remove(full);
@@ -37,10 +45,85 @@ protected:
 
     std::string path;
 
+    std::string read_file_bytes() const {
+        std::ifstream in(path + ".parquet", std::ios::binary);
+        return {std::istreambuf_iterator<char>(in), {}};
+    }
+
+    void write_file_bytes(const std::string& bytes) const {
+        std::ofstream(path + ".parquet", std::ios::binary) << bytes;
+    }
+
+    // Opening the file at `path` for reading must fail with exactly the Pattern 1 message ending in `reason`.
+    void expect_not_a_quiver_file(const std::string& reason) const {
+        EXPECT_THAT(
+            [&] { BinaryFile::open_file(path, 'r'); },
+            ThrowsMessage<std::runtime_error>(
+                "Cannot open_file: '" + path + ".parquet' is not a Quiver binary file: " + reason
+            )
+        );
+    }
+
+    // `n_labels` labels over a rows x cols grid, no time dimensions.
+    static BinaryMetadata make_grid_metadata(int64_t rows, int64_t cols, size_t n_labels) {
+        std::vector<std::string> labels;
+        for (size_t k = 0; k < n_labels; ++k) {
+            labels.push_back("agent_" + std::to_string(k + 1));
+        }
+        return BinaryMetadata::from_element(
+            Element()
+                .set("version", "2")
+                .set("initial_datetime", "2025-01-01T00:00:00")
+                .set("unit", "MW")
+                .set("dimensions", {"row", "col"})
+                .set("dimension_sizes", std::vector<int64_t>{rows, cols})
+                .set("labels", labels)
+        );
+    }
+
+    // Writes every record but (1, 1) of a make_grid_metadata file, last cell first, then reopens it and
+    // reads every record back: the values written, and NaN for the one left out.
+    void write_backwards_and_read_every_record(const BinaryMetadata& md) {
+        const int64_t rows = md.dimensions[0].size;
+        const int64_t cols = md.dimensions[1].size;
+        const size_t n_labels = md.labels.size();
+        auto value_at = [](int64_t row, int64_t col, size_t k) {
+            return static_cast<double>(row) * 1e6 + static_cast<double>(col) * 1e4 + static_cast<double>(k) + 0.5;
+        };
+        {
+            auto writer = BinaryFile::open_file(path, 'w', md);
+            std::vector<double> record(n_labels);
+            for (int64_t row = rows; row >= 1; --row) {
+                for (int64_t col = cols; col >= 1; --col) {
+                    if (row == 1 && col == 1) {
+                        continue;
+                    }
+                    for (size_t k = 0; k < n_labels; ++k) {
+                        record[k] = value_at(row, col, k);
+                    }
+                    writer.write(record, {{"row", row}, {"col", col}});
+                }
+            }
+        }
+        auto reader = BinaryFile::open_file(path, 'r');
+        size_t mismatches = 0;
+        for (int64_t row = 1; row <= rows; ++row) {
+            for (int64_t col = 1; col <= cols; ++col) {
+                const auto record = reader.read({{"row", row}, {"col", col}}, /*allow_nulls=*/true);
+                for (size_t k = 0; k < n_labels; ++k) {
+                    const bool matches =
+                        row == 1 && col == 1 ? std::isnan(record[k]) : record[k] == value_at(row, col, k);
+                    mismatches += matches ? 0 : 1;
+                }
+            }
+        }
+        EXPECT_EQ(mismatches, 0u);
+    }
+
     static BinaryMetadata make_simple_metadata() {
         return BinaryMetadata::from_element(
             Element()
-                .set("version", "1")
+                .set("version", "2")
                 .set("initial_datetime", "2025-01-01T00:00:00")
                 .set("unit", "MW")
                 .set("dimensions", {"row", "col"})
@@ -52,7 +135,7 @@ protected:
     static BinaryMetadata make_time_metadata() {
         return BinaryMetadata::from_element(
             Element()
-                .set("version", "1")
+                .set("version", "2")
                 .set("initial_datetime", "2025-01-01T00:00:00")
                 .set("unit", "MW")
                 .set("dimensions", {"stage", "block"})
@@ -71,7 +154,7 @@ protected:
     ) {
         return BinaryMetadata::from_element(
             Element()
-                .set("version", "1")
+                .set("version", "2")
                 .set("initial_datetime", initial_datetime)
                 .set("unit", "MW")
                 .set("dimensions", frequencies)
@@ -121,8 +204,8 @@ protected:
 TEST_F(BinaryTempFileFixture, WriteModeCreatesFiles) {
     auto md = make_simple_metadata();
     auto binary_file = BinaryFile::open_file(path, 'w', md);
-    EXPECT_TRUE(fs::exists(path + ".qvr"));
-    EXPECT_TRUE(fs::exists(path + ".toml"));
+    EXPECT_TRUE(fs::exists(path + ".parquet"));
+    EXPECT_FALSE(fs::exists(path + ".toml"));  // the metadata is in the file's footer, not beside it
 }
 
 TEST_F(BinaryTempFileFixture, ReadModeAfterWrite) {
@@ -134,7 +217,40 @@ TEST_F(BinaryTempFileFixture, ReadModeAfterWrite) {
 }
 
 TEST_F(BinaryTempFileFixture, ReadModeOnMissingFile) {
-    EXPECT_THROW(BinaryFile::open_file(path, 'r'), std::invalid_argument);
+    EXPECT_THAT(
+        [&] { BinaryFile::open_file(path, 'r'); },
+        ThrowsMessage<std::runtime_error>(HasSubstr("File not found: " + path + ".parquet"))
+    );
+}
+
+// The file cannot be created: its directory does not exist.
+TEST_F(BinaryTempFileFixture, WriteModeOnUnwritablePath) {
+    const auto missing = (fs::temp_directory_path() / "quiver_binary_test_missing_dir" / "data").string();
+    EXPECT_THAT(
+        [&] { BinaryFile::open_file(missing, 'w', make_simple_metadata()); },
+        ThrowsMessage<std::runtime_error>("Failed to open_file: cannot write '" + missing + ".parquet'")
+    );
+}
+
+// A row group is one data page per column, and a page size is an int32: 256 cells (the floor of a row group)
+// of 2^20 labels are 2^31 bytes of values. Refused before the file is created.
+TEST_F(BinaryTempFileFixture, WriteModeRejectsARowGroupPastThePageLimit) {
+    BinaryMetadata md;
+    md.version = "2";
+    md.unit = "MW";
+    md.dimensions = {{"row", 256, std::nullopt}};
+    md.labels.reserve(size_t{1} << 20);
+    for (size_t k = 0; k < size_t{1} << 20; ++k) {
+        md.labels.push_back(std::to_string(k));
+    }
+    EXPECT_THAT(
+        [&] { BinaryFile::open_file(path, 'w', md); },
+        ThrowsMessage<std::runtime_error>(
+            "Cannot open_file: a row group of 256 cells with 1048576 labels would reach the 2 GiB limit of a "
+            "Parquet page"
+        )
+    );
+    EXPECT_FALSE(fs::exists(path + ".parquet"));
 }
 
 TEST_F(BinaryTempFileFixture, WriteModeWithoutMetadata) {
@@ -145,8 +261,8 @@ TEST_F(BinaryTempFileFixture, TwoStepWriteWithOpenMember) {
     auto md = make_simple_metadata();
     BinaryFile binary_file(path);
     binary_file.open('w', md);
-    EXPECT_TRUE(fs::exists(path + ".qvr"));
-    EXPECT_TRUE(fs::exists(path + ".toml"));
+    EXPECT_TRUE(fs::exists(path + ".parquet"));
+    EXPECT_FALSE(fs::exists(path + ".toml"));  // the metadata is in the file's footer, not beside it
 }
 
 TEST_F(BinaryTempFileFixture, TwoStepReadWithOpenMember) {
@@ -279,6 +395,24 @@ TEST_F(BinaryTempFileFixture, DataPersistsAfterReopen) {
     auto v2 = reader.read({{"row", 2}, {"col", 2}});
     EXPECT_DOUBLE_EQ(v1[0], 1.0);
     EXPECT_DOUBLE_EQ(v2[0], 3.0);
+}
+
+// A writer reads too, and each record here starts where the previous operation ended: no seek is needed for
+// the position, one is for the change of direction. Without it the read returned 0.0 and wrote it over the
+// nulls, and the write after a read was lost.
+TEST_F(BinaryTempFileFixture, WriterAlternatesWritesAndReadsOfAdjacentRecords) {
+    {
+        auto writer = BinaryFile::open_file(path, 'w', make_simple_metadata());
+        writer.write({1.5, 2.5}, {{"row", 1}, {"col", 1}});
+        const auto unwritten = writer.read({{"row", 1}, {"col", 2}}, /*allow_nulls=*/true);
+        EXPECT_TRUE(std::isnan(unwritten[0]) && std::isnan(unwritten[1]));
+        writer.write({7.5, 8.5}, {{"row", 2}, {"col", 1}});
+    }
+    auto reader = BinaryFile::open_file(path, 'r');
+    EXPECT_EQ(reader.read({{"row", 1}, {"col", 1}}), (std::vector<double>{1.5, 2.5}));
+    const auto unwritten = reader.read({{"row", 1}, {"col", 2}}, /*allow_nulls=*/true);
+    EXPECT_TRUE(std::isnan(unwritten[0]) && std::isnan(unwritten[1]));
+    EXPECT_EQ(reader.read({{"row", 2}, {"col", 1}}), (std::vector<double>{7.5, 8.5}));
 }
 
 TEST_F(BinaryTempFileFixture, NegativeValues) {
@@ -471,12 +605,7 @@ TEST_F(BinaryTempFileFixture, MoveAssign) {
     EXPECT_DOUBLE_EQ(values[1], 2.0);
 
     // Clean up path2 files
-    for (auto ext : {".qvr", ".toml"}) {
-        auto full = path2 + ext;
-        if (fs::exists(full)) {
-            fs::remove(full);
-        }
-    }
+    fs::remove(path2 + ".parquet");
 }
 
 TEST_F(BinaryTempFileFixture, MoveAssignWriterUnregistersOldPath) {
@@ -494,12 +623,7 @@ TEST_F(BinaryTempFileFixture, MoveAssignWriterUnregistersOldPath) {
     // After destruction, path is also unregistered
     EXPECT_NO_THROW(BinaryFile::open_file(path, 'r'));
 
-    for (auto ext : {".qvr", ".toml"}) {
-        auto full = path2 + ext;
-        if (fs::exists(full)) {
-            fs::remove(full);
-        }
-    }
+    fs::remove(path2 + ".parquet");
 }
 
 // ============================================================================
@@ -523,10 +647,10 @@ TEST_F(BinaryTempFileFixture, InvalidTimeDimensionCoordinates) {
 TEST_F(BinaryTempFileFixture, InitialDatetimeYear1960) {
     // initial_datetime in 1960 is before the Unix epoch. The metadata's time-dimension
     // computation and the write/read round-trip must handle pre-1970 dates, asserting the exact
-    // value survives serialization to the .toml sidecar and back.
+    // value survives serialization to the file's footer and back.
     auto md = BinaryMetadata::from_element(
         Element()
-            .set("version", "1")
+            .set("version", "2")
             .set("initial_datetime", "1960-01-01T00:00:00")
             .set("unit", "MW")
             .set("dimensions", {"stage", "block"})
@@ -550,7 +674,7 @@ TEST_F(BinaryTempFileFixture, InitialDatetimeYear1960) {
         std::chrono::sys_days{std::chrono::year{1960} / std::chrono::January / 1}
     };
     EXPECT_EQ(reader.get_metadata().initial_datetime, expected);
-    // ...and the serialized sidecar must read back the same string via to_toml().
+    // ...and the metadata in the footer must read back the same string via to_toml().
     EXPECT_NE(reader.get_metadata().to_toml().find("1960-01-01T00:00:00"), std::string::npos);
 
     auto v1 = reader.read({{"stage", 1}, {"block", 1}});
@@ -698,7 +822,7 @@ TEST_F(BinaryTempFileFixture, MovedWriterClearsRegistryOnDestruction) {
 
 TEST_F(BinaryTempFileFixture, OpenFileWriteFailureDoesNotLeakRegistry) {
     // Force to_toml() -> validate() to throw by setting an invalid version.
-    // validate() at src/binary/binary_metadata.cpp rejects version != "1".
+    // validate() at src/binary/binary_metadata.cpp rejects version != "2".
     auto bad_md = make_simple_metadata();
     bad_md.version = "999";
 
@@ -722,7 +846,7 @@ TEST_F(BinaryTempFileFixture, SingleTimeDimensionSkipsConsistencyCheck) {
     // With only one time dimension, there's no inner time dim to validate
     auto md = BinaryMetadata::from_element(
         Element()
-            .set("version", "1")
+            .set("version", "2")
             .set("initial_datetime", "2025-01-01T00:00:00")
             .set("unit", "MW")
             .set("dimensions", {"month", "scenario"})
@@ -733,4 +857,147 @@ TEST_F(BinaryTempFileFixture, SingleTimeDimensionSkipsConsistencyCheck) {
     );
     auto binary_file = BinaryFile::open_file(path, 'w', md);
     EXPECT_NO_THROW(binary_file.write({1.0}, {{"month", 12}, {"scenario", 3}}));
+}
+
+// ============================================================================
+// BinaryParquetContainer
+// ============================================================================
+
+// A row group is max(256, 2^20 / labels) cells of whole records. 1,024 labels make that 1,024 cells, so
+// 50 x 43 = 2,150 cells are two full row groups and a last one of 102 cells.
+TEST_F(BinaryTempFileFixture, RoundTripAcrossRowGroupsWithShortLastGroup) {
+    write_backwards_and_read_every_record(make_grid_metadata(50, 43, 1024));
+}
+
+// The smallest file: one cell, so one row group far below the 256-cell floor.
+TEST_F(BinaryTempFileFixture, RoundTripOfSingleCellFile) {
+    write_backwards_and_read_every_record(make_grid_metadata(1, 1, 3));
+}
+
+// The label column is a dictionary index that cycles every 6,001 values of 13 bits: 78,013 bytes, past the
+// 65,535 a 2-byte Snappy copy offset reaches. 12 cells make the page longer than one cycle.
+TEST_F(BinaryTempFileFixture, RoundTripWithLabelIndexPeriodAbove64KiB) {
+    write_backwards_and_read_every_record(make_grid_metadata(3, 4, 6001));
+}
+
+// The value payload of every row group starts on a multiple of 8 and holds the records as raw doubles.
+TEST_F(BinaryTempFileFixture, ValuesAreRawAlignedDoubles) {
+    {
+        auto writer = BinaryFile::open_file(path, 'w', make_simple_metadata());
+        writer.write({1234.5, -6789.25}, {{"row", 1}, {"col", 1}});
+    }
+    const auto bytes = read_file_bytes();
+    const double record[2] = {1234.5, -6789.25};
+    const auto offset = bytes.find(std::string(reinterpret_cast<const char*>(record), sizeof(record)));
+    ASSERT_NE(offset, std::string::npos);
+    EXPECT_EQ(offset % 8, 0u);
+}
+
+TEST_F(BinaryTempFileFixture, NeverWrittenFileReadsAsNulls) {
+    {
+        auto writer = BinaryFile::open_file(path, 'w', make_simple_metadata());
+    }
+    auto reader = BinaryFile::open_file(path, 'r');
+    for (int64_t row = 1; row <= 3; ++row) {
+        for (int64_t col = 1; col <= 2; ++col) {
+            const auto values = reader.read({{"row", row}, {"col", col}}, /*allow_nulls=*/true);
+            EXPECT_TRUE(std::isnan(values[0]) && std::isnan(values[1]));
+        }
+    }
+}
+
+TEST_F(BinaryTempFileFixture, TruncatedFileIsRejected) {
+    {
+        auto writer = BinaryFile::open_file(path, 'w', make_simple_metadata());
+    }
+    const auto bytes = read_file_bytes();
+
+    write_file_bytes(bytes.substr(0, bytes.size() / 2));
+    expect_not_a_quiver_file("it does not start and end with the Parquet magic 'PAR1'");
+
+    write_file_bytes(bytes.substr(0, 8));
+    expect_not_a_quiver_file("it is too short to be a Parquet file");
+
+    // Both magics and the footer length survive, the bytes between them do not
+    write_file_bytes(bytes.substr(0, 4) + bytes.substr(bytes.size() - 8));
+    expect_not_a_quiver_file("its footer length exceeds the file");
+}
+
+TEST_F(BinaryTempFileFixture, GarbageFileIsRejected) {
+    write_file_bytes(std::string(64, 'x'));
+    expect_not_a_quiver_file("it does not start and end with the Parquet magic 'PAR1'");
+
+    write_file_bytes("");
+    expect_not_a_quiver_file("it is too short to be a Parquet file");
+
+    // The Parquet envelope around a footer that is not Thrift
+    auto write_footer = [this](const std::string& footer) {
+        const auto footer_length = static_cast<uint32_t>(footer.size());
+        write_file_bytes(
+            "PAR1" + footer + std::string(reinterpret_cast<const char*>(&footer_length), sizeof(footer_length)) + "PAR1"
+        );
+    };
+    write_footer(std::string(100, '\xFF'));
+    expect_not_a_quiver_file("its footer is malformed");
+
+    // Well-formed Thrift the reader must not follow to the end. Field 15, which it skips, as a list nested
+    // 100 deep: a level costs one byte, and skipping recurses (20,000 levels overflowed the stack).
+    write_footer("\xF9" + std::string(99, '\x19') + '\x03' + '\0');
+    expect_not_a_quiver_file("its footer is malformed");
+
+    // A schema, and a list of row groups, of empty structs: one byte each, and many more once stored
+    // (a 20 MB schema took 5 GB before the file was refused for having no 'quiver' key).
+    write_footer("\x29\x3C" + std::string(3, '\0') + '\0');
+    expect_not_a_quiver_file("its footer is malformed");
+    write_footer("\x49\x1C" + std::string(1, '\0') + '\0');
+    expect_not_a_quiver_file("its footer is malformed");
+}
+
+// Metadata describing another grid than the row groups hold would send every record offset astray.
+TEST_F(BinaryTempFileFixture, RowCountMustMatchTheMetadata) {
+    {
+        auto writer = BinaryFile::open_file(path, 'w', make_simple_metadata());
+    }
+    auto bytes = read_file_bytes();
+    // Same length, so the footer still parses: the grid becomes 3 x 3 and the file is 6 rows short
+    const std::string sizes = "dimension_sizes = [ 3, 2 ]";
+    const auto at = bytes.find(sizes);
+    ASSERT_NE(at, std::string::npos);
+    bytes.replace(at, sizes.size(), "dimension_sizes = [ 3, 3 ]");
+    write_file_bytes(bytes);
+    expect_not_a_quiver_file("it holds 12 rows, its metadata describes 18");
+}
+
+// The metadata of a file from another version of the format, here the .qvr/.toml pair's "1".
+TEST_F(BinaryTempFileFixture, MetadataOfAnotherVersionIsRejected) {
+    {
+        auto writer = BinaryFile::open_file(path, 'w', make_simple_metadata());
+    }
+    auto bytes = read_file_bytes();
+    const std::string version = "version = '2'";
+    const auto at = bytes.find(version);
+    ASSERT_NE(at, std::string::npos);
+    bytes.replace(at, version.size(), "version = '1'");
+    write_file_bytes(bytes);
+    expect_not_a_quiver_file("its 'quiver' metadata is invalid: Incompatible file version: expected 2, got 1");
+}
+
+// Files pyarrow wrote (tests/fixtures/generate_parquet.py): valid Parquet with the columns of a 3 x 2 file of
+// two labels, but not the layout a record can be read from or overwritten in.
+TEST_F(BinaryTempFileFixture, ForeignParquetFileIsRejected) {
+    const std::vector<std::pair<std::string, std::string>> fixtures = {
+        // No metadata at all
+        {"parquet_foreign.parquet", "its footer has no 'quiver' key"},
+        // A Quiver file read and saved again with pyarrow's defaults keeps the key, but its values are
+        // Snappy-compressed and dictionary-encoded
+        {"parquet_resaved.parquet", "the value chunk of row group 1 is not PLAIN and uncompressed"},
+        // Uncompressed and PLAIN, but with min/max statistics a write() would falsify
+        {"parquet_resaved_statistics.parquet", "the value chunk of row group 1 carries min/max statistics"},
+        // The metadata of another grid
+        {"parquet_resaved_other_columns.parquet", "its columns are not the dimensions followed by 'label' and 'value'"},
+    };
+    for (const auto& [fixture, reason] : fixtures) {
+        fs::copy_file(SCHEMA_PATH("fixtures/" + fixture), path + ".parquet", fs::copy_options::overwrite_existing);
+        expect_not_a_quiver_file(reason);
+    }
 }

@@ -13,7 +13,7 @@ function cleanup(paths...)
     # their finalizers. One GC pass before cleanup is enough to release them.
     GC.gc()
     for p in paths
-        for ext in [".qvr", ".toml"]
+        for ext in [".parquet", ".toml"]
             f = p * ext
             isfile(f) && rm(f)
         end
@@ -833,7 +833,7 @@ end
 
             reopened = Quiver.Binary.open_file(path_out; mode = 'r')
             Quiver.Binary.close!(reopened)
-            @test isfile(path_out * ".qvr")
+            @test isfile(path_out * ".parquet")
         finally
             cleanup(path_a, path_b, path_out)
         end
@@ -2136,7 +2136,7 @@ end
                     return Quiver.close!(e)
                 end
             end
-            @test isfile(path_out * ".qvr")
+            @test isfile(path_out * ".parquet")
         finally
             cleanup(path_a, path_b, path_out)
         end
@@ -2202,12 +2202,12 @@ end
             fb = Quiver.Binary.open_file(path_b; mode = 'r')
             try
                 ea, eb = Quiver.Expression(fa), Quiver.Expression(fb)
-                # saves both results and compares the bytes (NaN-safe and shape-agnostic)
+                # saves both results and compares the bytes (NaN-safe and shape-agnostic; the
+                # metadata is in the file's footer, so it is compared too)
                 function same_output(from_files, from_expressions)
                     Quiver.save(from_files, out1)
                     Quiver.save(from_expressions, out2)
-                    @test read(out1 * ".qvr") == read(out2 * ".qvr")
-                    @test read(out1 * ".toml", String) == read(out2 * ".toml", String)
+                    @test read(out1 * ".parquet") == read(out2 * ".parquet")
                 end
                 ops = [
                     (x, y) -> x + y,
@@ -2286,7 +2286,7 @@ end
                         e
                     end
                     @test err isa Quiver.DatabaseException && occursin("already open for writing", err.msg)
-                    @test !isfile(path_out * ".qvr")
+                    @test !isfile(path_out * ".parquet")
                     @test !isfile(path_out * ".toml")
                     @test Quiver.Binary.get_labels(Quiver.get_metadata(w)) == ["val1", "val2"]
                     Quiver.Binary.write!(w; data = [1.0, 2.0], row = 1, col = 1)
@@ -2340,7 +2340,7 @@ end
                 e
             end
             @test err isa Quiver.DatabaseException && occursin("Null argument", err.msg)
-            @test !isfile(path_out * ".qvr")
+            @test !isfile(path_out * ".parquet")
         finally
             cleanup(path_a, path_out)
         end

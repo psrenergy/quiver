@@ -5,6 +5,65 @@ All notable changes to Quiver are recorded here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Entries that require
 callers to change something are prefixed **BREAKING** and say what to do.
 
+## [0.14.0] — unreleased
+
+### Changed
+
+- **BREAKING — a binary file is one Parquet file; `.qvr` + `.toml` is gone.** `open_file`, an
+  expression `save` and `csv_to_bin` used to write `<path>.qvr` plus a `<path>.toml` metadata
+  sidecar. They now write a single `<path>.parquet`: one row per cell and label, with a
+  `required int32` column per dimension (1-based, the values passed to `read`/`write`), a `label`
+  string column and a `value` double column. The metadata TOML is inside the file, in the Parquet
+  footer's key-value metadata under the key `quiver`. DuckDB, pyarrow, polars, pandas, Spark,
+  DataFusion and Parquet2.jl read the file directly (see `docs/binary_files.md`); `NaN` is still
+  the missing value, so use `nullif(value, 'nan'::double)` in SQL. No C++, C API, Julia or Lua
+  signature changed and every path is still given without an extension. Affects C++, the C API,
+  Julia and Lua.
+
+  *Adapt:*
+  - **Regenerate every `.qvr` file.** An old `.qvr`/`.toml` pair cannot be opened
+    (`File not found: <path>.parquet`) and there is no converter: produce the files again with
+    this version. The one bridge is the CSV form: a `<path>.csv` + `<path>.toml` pair that
+    `bin_to_csv` wrote *before* upgrading becomes a `.parquet` through `csv_to_bin` once the
+    `.toml`'s `version` is changed to `"2"`.
+  - **Change every glob, cleanup rule, `.gitignore` entry and file list on `*.qvr`** to
+    `*.parquet`, and drop the ones on the binary files' `*.toml`. A path stored with an extension
+    (for example in a `time_series_files` column) must be updated by its owner; Quiver does not
+    rewrite it.
+  - **A `.toml` now exists only beside a CSV.** `bin_to_csv` writes `<path>.csv` *and*
+    `<path>.toml`; `csv_to_bin` reads both and writes `<path>.parquet`. Code that read
+    `<path>.toml` next to a binary file must take the metadata from `get_metadata()` or from the
+    file's footer (`parquet_kv_metadata` in DuckDB) instead.
+  - **Rename a dimension called `label` or `value`.** Both names are reserved for the file's own
+    columns (`Cannot validate: dimension name '<name>' is reserved for the file's column of that
+    name`). Dimension names must also be unique ignoring ASCII case (`Stage` and `stage` now
+    collide) and cannot be empty.
+  - **Metadata `version` is `"2"`.** `"1"` is rejected (`Incompatible file version: expected 2,
+    got 1`). The Lua `quiver.metadata{}` default changed with it; a caller that passes `version`
+    explicitly — to `from_element`, `Metadata(; ...)`, or in TOML text given to
+    `from_toml_content` — must pass `"2"`.
+  - **Do not re-save a binary file with another tool.** Opening for read now validates the footer,
+    and a Parquet file Quiver did not write — including a Quiver file read and written back by
+    pyarrow, polars or DuckDB — fails with `Cannot open_file: '<path>.parquet' is not a Quiver
+    binary file: <reason>`. Read with anything; write only through Quiver.
+  - New limits, each a `Cannot validate: ...` or `Cannot open_file: ...` error: a dimension size
+    above 2,147,483,647, a grid above 2^63-1 bytes, and a geometry whose row group would reach the
+    2 GiB Parquet page limit.
+
+  In Lua, `db:bin_to_csv` now also refuses a path whose `.toml` would be the database file or one
+  of its journals, and the binary writers check `<path>.parquet` instead of `<path>.qvr` /
+  `<path>.toml`.
+
+### Fixed
+
+- **A Lua binary writer could truncate the database file through another name of it.**
+  `db:bin_to_csv`, `db:csv_to_bin`, `db:open_file` with mode `"w"` and `save` append a suffix to
+  the script's path, and the suffixed name was compared with the database file only as spelled.
+  When it was another name of that file — a Windows 8.3 short name (`db:bin_to_csv("STUDYD~1")`
+  beside a database named `studydatabase.csv`) or a symlink — the writer truncated the live
+  database. The suffixed name is now resolved again before the check, and the call fails with
+  `Cannot <op>: path '<p>' is the database file or one of its journals`. Affects Lua.
+
 ## [0.13.9] — unreleased
 
 ### Added
@@ -1676,6 +1735,7 @@ are functionally identical to 0.10.0.
   `read_time_series_group` emits for a NULL STRING cell — so feeding a read result back with the
   mask stripped was UB. A NULL entry, or a NULL per-column data pointer, is now SQL NULL.
 
+[0.14.0]: https://github.com/psrenergy/quiver/compare/v0.13.9...v0.14.0
 [0.13.9]: https://github.com/psrenergy/quiver/compare/v0.13.8...v0.13.9
 [0.13.8]: https://github.com/psrenergy/quiver/compare/v0.13.5...v0.13.8
 [0.13.5]: https://github.com/psrenergy/quiver/compare/v0.13.4...v0.13.5

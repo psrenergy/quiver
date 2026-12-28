@@ -23,7 +23,7 @@ protected:
     }
 
     void TearDown() override {
-        for (auto ext : {".qvr", ".toml", ".csv"}) {
+        for (auto ext : {".parquet", ".toml", ".csv"}) {
             auto full = path + ext;
             if (fs::exists(full)) {
                 fs::remove(full);
@@ -36,7 +36,7 @@ protected:
     quiver_binary_metadata_t* make_simple_metadata() {
         quiver_element_t* el = nullptr;
         quiver_element_create(&el);
-        quiver_element_set_string(el, "version", "1");
+        quiver_element_set_string(el, "version", "2");
         quiver_element_set_string(el, "initial_datetime", "2025-01-01T00:00:00");
         quiver_element_set_string(el, "unit", "MW");
 
@@ -51,6 +51,16 @@ protected:
         quiver_binary_metadata_from_element(el, &md);
         quiver_element_destroy(el);
         return md;
+    }
+
+    // The .toml csv_to_bin reads next to the CSV, as bin_to_csv leaves it.
+    void write_simple_toml() {
+        auto* md = make_simple_metadata();
+        char* toml = nullptr;
+        ASSERT_EQ(quiver_binary_metadata_to_toml(md, &toml), QUIVER_OK);
+        std::ofstream(path + ".toml") << toml;
+        quiver_database_free_string(toml);
+        quiver_binary_metadata_free(md);
     }
 };
 
@@ -67,8 +77,10 @@ TEST_F(BinaryCApiCSVFixture, BinToCsvCreatesFile) {
     }
     quiver_binary_metadata_free(md);
 
+    EXPECT_FALSE(fs::exists(path + ".toml"));
     EXPECT_EQ(quiver_csv_converter_bin_to_csv(path.c_str(), 1), QUIVER_OK);
     EXPECT_TRUE(fs::exists(path + ".csv"));
+    EXPECT_TRUE(fs::exists(path + ".toml"));  // the metadata csv_to_bin reads back
 }
 
 // ============================================================================
@@ -94,10 +106,10 @@ TEST_F(BinaryCApiCSVFixture, CsvToBinCreatesFile) {
     quiver_binary_metadata_free(md);
 
     quiver_csv_converter_bin_to_csv(path.c_str(), 0);
-    fs::remove(path + ".qvr");
+    fs::remove(path + ".parquet");
 
     EXPECT_EQ(quiver_csv_converter_csv_to_bin(path.c_str()), QUIVER_OK);
-    EXPECT_TRUE(fs::exists(path + ".qvr"));
+    EXPECT_TRUE(fs::exists(path + ".parquet"));
 }
 
 // ============================================================================
@@ -124,7 +136,7 @@ TEST_F(BinaryCApiCSVFixture, RoundTrip) {
 
     // bin -> csv
     ASSERT_EQ(quiver_csv_converter_bin_to_csv(path.c_str(), 0), QUIVER_OK);
-    fs::remove(path + ".qvr");
+    fs::remove(path + ".parquet");
 
     // csv -> bin
     ASSERT_EQ(quiver_csv_converter_csv_to_bin(path.c_str()), QUIVER_OK);
@@ -221,7 +233,7 @@ TEST_F(BinaryCApiCSVFixture, RoundTripAllPositions) {
     quiver_binary_metadata_free(md);
 
     ASSERT_EQ(quiver_csv_converter_bin_to_csv(path.c_str(), 0), QUIVER_OK);
-    fs::remove(path + ".qvr");
+    fs::remove(path + ".parquet");
     ASSERT_EQ(quiver_csv_converter_csv_to_bin(path.c_str()), QUIVER_OK);
 
     // Verify all positions
@@ -274,7 +286,7 @@ TEST_F(BinaryCApiCSVFixture, CsvToBinNonExistentFile) {
 }
 
 TEST_F(BinaryCApiCSVFixture, CsvToBinMissingToml) {
-    // Create a CSV file but no TOML sidecar
+    // Create a CSV file but not its .toml companion
     {
         std::ofstream csv(path + ".csv");
         csv << "row,col,val1,val2\n1,1,1.0,2.0\n";
@@ -288,12 +300,7 @@ TEST_F(BinaryCApiCSVFixture, CsvToBinMissingToml) {
 }
 
 TEST_F(BinaryCApiCSVFixture, CsvToBinTrailingGarbageReportsMessage) {
-    auto* md = make_simple_metadata();
-    quiver_binary_file_t* binary_file = nullptr;
-    ASSERT_EQ(quiver_binary_file_open_file(path.c_str(), 'w', md, &binary_file), QUIVER_OK);  // writes the .toml
-    quiver_binary_file_close(binary_file);
-    quiver_binary_metadata_free(md);
-
+    write_simple_toml();
     {
         std::ofstream csv(path + ".csv");
         csv << "row,col,val1,val2\n1,1,9.99abc,2.0\n";
@@ -304,13 +311,7 @@ TEST_F(BinaryCApiCSVFixture, CsvToBinTrailingGarbageReportsMessage) {
 }
 
 TEST_F(BinaryCApiCSVFixture, CsvToBinShortRowReportsLine) {
-    // Opening a writer writes the .toml sidecar csv_to_bin reads; the metadata is copied, so free it now.
-    auto* md = make_simple_metadata();
-    quiver_binary_file_t* binary_file = nullptr;
-    const auto opened = quiver_binary_file_open_file(path.c_str(), 'w', md, &binary_file);
-    quiver_binary_metadata_free(md);
-    ASSERT_EQ(opened, QUIVER_OK);
-    quiver_binary_file_close(binary_file);
+    write_simple_toml();
     {
         std::ofstream csv(path + ".csv");
         csv << "row,col,val1,val2\n1\n";

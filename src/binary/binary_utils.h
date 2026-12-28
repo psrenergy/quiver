@@ -11,9 +11,15 @@
 
 namespace quiver {
 
-constexpr std::string_view QVR_EXTENSION = ".qvr";
+// A binary file is `path` + PARQUET_EXTENSION. Its CSV text form is the pair `path` + CSV_EXTENSION and
+// `path` + TOML_EXTENSION (the metadata a CSV cannot carry).
+constexpr std::string_view PARQUET_EXTENSION = ".parquet";
 constexpr std::string_view TOML_EXTENSION = ".toml";
 constexpr std::string_view CSV_EXTENSION = ".csv";
+
+// The Parquet columns that follow the dimension columns, so no dimension may take either name.
+constexpr std::string_view LABEL_COLUMN = "label";
+constexpr std::string_view VALUE_COLUMN = "value";
 
 namespace chrono = std::chrono;
 

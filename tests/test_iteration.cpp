@@ -10,7 +10,7 @@ namespace {
 BinaryMetadata make_simple_metadata() {
     return BinaryMetadata::from_element(
         Element()
-            .set("version", "1")
+            .set("version", "2")
             .set("initial_datetime", "2025-01-01T00:00:00")
             .set("unit", "MW")
             .set("dimensions", {"row", "col"})
@@ -22,7 +22,7 @@ BinaryMetadata make_simple_metadata() {
 BinaryMetadata make_time_metadata() {
     return BinaryMetadata::from_element(
         Element()
-            .set("version", "1")
+            .set("version", "2")
             .set("initial_datetime", "2025-01-01T00:00:00")
             .set("unit", "MW")
             .set("dimensions", {"stage", "block"})
@@ -93,7 +93,7 @@ TEST(IterationTest, NextDimensionsResumesMidPeriodStartOnlyInTheStartingPeriod) 
     // used to resume day 15 there too, skipping 2026-03-01..14.
     auto md = BinaryMetadata::from_element(
         Element()
-            .set("version", "1")
+            .set("version", "2")
             .set("initial_datetime", "2025-03-15T00:00:00")
             .set("unit", "MW")
             .set("dimensions", {"year", "month", "day"})
@@ -123,7 +123,7 @@ TEST(IterationTest, NextDimensionsResumesMidPeriodStartWhenANonTimeOuterDimensio
     // so scenario 2 resumes on day 5, not day 1. This is why the restore step exists.
     auto md = BinaryMetadata::from_element(
         Element()
-            .set("version", "1")
+            .set("version", "2")
             .set("initial_datetime", "2025-01-05T00:00:00")
             .set("unit", "MW")
             .set("dimensions", {"scenario", "month", "day"})
@@ -149,7 +149,7 @@ TEST(IterationTest, NextDimensionsResumesMidPeriodStartWhenANonTimeOuterDimensio
     // starts computed from a snapshot taken before the restore would give (2, 1, 3, 1) here.
     auto md4 = BinaryMetadata::from_element(
         Element()
-            .set("version", "1")
+            .set("version", "2")
             .set("initial_datetime", "2025-03-15T00:00:00")
             .set("unit", "MW")
             .set("dimensions", {"scenario", "year", "month", "day"})

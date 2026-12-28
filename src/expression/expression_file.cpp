@@ -1,3 +1,4 @@
+#include "binary/parquet_layout.h"
 #include "quiver/binary/binary_file.h"
 #include "quiver/expression/expression_node.h"
 
@@ -8,7 +9,7 @@
 
 namespace quiver {
 
-ExpressionFile::ExpressionFile(const std::string& path) : meta_(BinaryMetadata::from_toml_file(path)), file_(path) {
+ExpressionFile::ExpressionFile(const std::string& path) : meta_(parquet::read_footer(path).metadata), file_(path) {
     dim_map_.reserve(meta_.dimensions.size());
 }
 

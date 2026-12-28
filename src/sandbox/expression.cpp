@@ -6,6 +6,7 @@
 #endif
 #include "quiver/expression/expression.h"
 
+#include "binary/binary_utils.h"
 #include "quiver/binary/binary_file.h"
 #include "quiver/binary/binary_metadata.h"
 #include "quiver/database.h"
@@ -140,7 +141,7 @@ void bind_expression(
     // The expression methods, one body each for every usertype that is an expression. Saving from a
     // file reads it by path and leaves the handle open.
     auto save = [&db, &handles](const AbstractExpression& self, const std::string& path) {
-        self.save(handles.resolve_write_path(db, "save", path, {".qvr", ".toml"}));
+        self.save(handles.resolve_write_path(db, "save", path, {PARQUET_EXTENSION}));
     };
     auto get_metadata = [](const AbstractExpression& self) -> BinaryMetadata { return self.get_metadata(); };
     auto aggregate = [](const AbstractExpression& self,

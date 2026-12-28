@@ -7,7 +7,7 @@ include("fixture.jl")
 
 function make_valid_toml()
     return """
-        version = "1"
+        version = "2"
         dimensions = ["stage", "block"]
         dimension_sizes = [4, 31]
         time_dimensions = ["stage", "block"]
@@ -25,7 +25,7 @@ end
 
     @testset "from_toml_content all fields populated" begin
         md = Quiver.Binary.from_toml_content(make_valid_toml())
-        @test Quiver.Binary.get_version(md) == "1"
+        @test Quiver.Binary.get_version(md) == "2"
         @test Quiver.Binary.get_unit(md) == "MW"
         @test Quiver.Binary.get_labels(md) == ["plant_1", "plant_2"]
 
@@ -68,7 +68,7 @@ end
 
     @testset "from_toml_content initial values non-Jan 1st" begin
         toml = """
-            version = "1"
+            version = "2"
             dimensions = ["stage", "block"]
             dimension_sizes = [4, 31]
             time_dimensions = ["stage", "block"]
@@ -85,7 +85,7 @@ end
 
     @testset "from_toml_content initial values hourly offset" begin
         toml = """
-            version = "1"
+            version = "2"
             dimensions = ["month", "day", "hour"]
             dimension_sizes = [12, 31, 24]
             time_dimensions = ["month", "day", "hour"]
@@ -103,7 +103,7 @@ end
 
     @testset "from_toml_content mixed time and non-time" begin
         toml = """
-            version = "1"
+            version = "2"
             dimensions = ["stage", "scenario", "block"]
             dimension_sizes = [4, 3, 31]
             time_dimensions = ["stage", "block"]
@@ -123,7 +123,7 @@ end
 
     @testset "from_toml_content error time dimension not in dimensions" begin
         toml = """
-            version = "1"
+            version = "2"
             dimensions = ["stage", "block"]
             dimension_sizes = [4, 31]
             time_dimensions = ["stage", "nonexistent"]
@@ -137,7 +137,7 @@ end
 
     @testset "from_toml_content error time dimensions out of order" begin
         toml = """
-            version = "1"
+            version = "2"
             dimensions = ["stage", "block"]
             dimension_sizes = [4, 31]
             time_dimensions = ["block", "stage"]
@@ -151,7 +151,7 @@ end
 
     @testset "from_toml_content wrong-typed array entry" begin
         toml = """
-            version = "1"
+            version = "2"
             dimensions = ["row", 2]
             dimension_sizes = [3, 2]
             initial_datetime = "2025-01-01T00:00:00"
@@ -164,7 +164,7 @@ end
 
     @testset "from_toml_content missing unit names the key" begin
         toml = """
-            version = "1"
+            version = "2"
             dimensions = ["row"]
             dimension_sizes = [3]
             initial_datetime = "2025-01-01T00:00:00"
@@ -176,7 +176,7 @@ end
 
     @testset "from_toml_content no time dimensions" begin
         toml = """
-            version = "1"
+            version = "2"
             dimensions = ["row", "col"]
             dimension_sizes = [3, 2]
             time_dimensions = []
@@ -200,14 +200,14 @@ end
         md = Quiver.Binary.Metadata(;
             initial_datetime = "2025-01-01T00:00:00",
             unit = "MW",
-            version = "1",
+            version = "2",
             labels = ["val1", "val2"],
             dimensions = ["row", "col"],
             dimension_sizes = Int64[3, 2],
         )
 
         @test Quiver.Binary.get_unit(md) == "MW"
-        @test Quiver.Binary.get_version(md) == "1"
+        @test Quiver.Binary.get_version(md) == "2"
         @test Quiver.Binary.get_labels(md) == ["val1", "val2"]
 
         dims = Quiver.Binary.get_dimensions(md)
@@ -223,7 +223,7 @@ end
         md = Quiver.Binary.Metadata(;
             initial_datetime = "2025-01-01T00:00:00",
             unit = "MW",
-            version = "1",
+            version = "2",
             labels = ["plant_1", "plant_2", "plant_3"],
             dimensions = ["stage", "block"],
             dimension_sizes = Int64[4, 31],
@@ -271,7 +271,7 @@ end
 
     @testset "from_element valid with time dimensions" begin
         el = Quiver.Element()
-        el["version"] = "1"
+        el["version"] = "2"
         el["initial_datetime"] = "2025-01-01T00:00:00"
         el["unit"] = "MW"
         el["dimensions"] = ["stage", "block"]
@@ -282,7 +282,7 @@ end
 
         md = Quiver.Binary.from_element(el)
         @test Quiver.Binary.get_unit(md) == "MW"
-        @test Quiver.Binary.get_version(md) == "1"
+        @test Quiver.Binary.get_version(md) == "2"
         @test Quiver.Binary.get_labels(md) == ["plant_1", "plant_2"]
         @test Quiver.Binary.get_number_of_time_dimensions(md) == 2
 
@@ -302,7 +302,7 @@ end
 
     @testset "from_element valid without time dimensions" begin
         el = Quiver.Element()
-        el["version"] = "1"
+        el["version"] = "2"
         el["initial_datetime"] = "2025-01-01T00:00:00"
         el["unit"] = "MW"
         el["dimensions"] = ["row", "col"]
@@ -318,7 +318,7 @@ end
 
     @testset "from_element round-trip equivalence with toml" begin
         el = Quiver.Element()
-        el["version"] = "1"
+        el["version"] = "2"
         el["initial_datetime"] = "2025-01-01T00:00:00"
         el["unit"] = "MW"
         el["dimensions"] = ["stage", "block"]
@@ -367,7 +367,7 @@ end
 
     @testset "from_element missing unit" begin
         el = Quiver.Element()
-        el["version"] = "1"
+        el["version"] = "2"
         el["initial_datetime"] = "2025-01-01T00:00:00"
         el["dimensions"] = ["row"]
         el["dimension_sizes"] = Int64[3]
@@ -377,7 +377,7 @@ end
 
     @testset "from_element missing initial_datetime" begin
         el = Quiver.Element()
-        el["version"] = "1"
+        el["version"] = "2"
         el["unit"] = "MW"
         el["dimensions"] = ["row"]
         el["dimension_sizes"] = Int64[3]
@@ -387,7 +387,7 @@ end
 
     @testset "from_element missing dimensions" begin
         el = Quiver.Element()
-        el["version"] = "1"
+        el["version"] = "2"
         el["initial_datetime"] = "2025-01-01T00:00:00"
         el["unit"] = "MW"
         el["dimension_sizes"] = Int64[3]
@@ -397,7 +397,7 @@ end
 
     @testset "from_element missing dimension_sizes" begin
         el = Quiver.Element()
-        el["version"] = "1"
+        el["version"] = "2"
         el["initial_datetime"] = "2025-01-01T00:00:00"
         el["unit"] = "MW"
         el["dimensions"] = ["row"]
@@ -407,7 +407,7 @@ end
 
     @testset "from_element missing labels" begin
         el = Quiver.Element()
-        el["version"] = "1"
+        el["version"] = "2"
         el["initial_datetime"] = "2025-01-01T00:00:00"
         el["unit"] = "MW"
         el["dimensions"] = ["row"]
@@ -417,7 +417,7 @@ end
 
     @testset "from_element invalid version propagates validation" begin
         el = Quiver.Element()
-        el["version"] = "2"
+        el["version"] = "1"
         el["initial_datetime"] = "2025-01-01T00:00:00"
         el["unit"] = "MW"
         el["dimensions"] = ["row"]
@@ -528,7 +528,7 @@ end
 
     @testset "Validation: wrong version" begin
         toml = """
-            version = "2"
+            version = "1"
             dimensions = ["row"]
             dimension_sizes = [3]
             time_dimensions = []
@@ -556,7 +556,7 @@ end
 
     @testset "Validation: empty dimensions" begin
         toml = """
-            version = "1"
+            version = "2"
             dimensions = []
             dimension_sizes = []
             time_dimensions = []
@@ -570,7 +570,7 @@ end
 
     @testset "Validation: empty labels" begin
         toml = """
-            version = "1"
+            version = "2"
             dimensions = ["row"]
             dimension_sizes = [3]
             time_dimensions = []
@@ -584,7 +584,7 @@ end
 
     @testset "Validation: zero dimension size" begin
         toml = """
-            version = "1"
+            version = "2"
             dimensions = ["row"]
             dimension_sizes = [0]
             time_dimensions = []
@@ -598,7 +598,7 @@ end
 
     @testset "Validation: negative dimension size" begin
         toml = """
-            version = "1"
+            version = "2"
             dimensions = ["row"]
             dimension_sizes = [-1]
             time_dimensions = []
@@ -610,9 +610,25 @@ end
         @test_throws Quiver.DatabaseException Quiver.Binary.from_toml_content(toml)
     end
 
+    @testset "Validation: reserved dimension name" begin
+        toml = """
+            version = "2"
+            dimensions = ["value"]
+            dimension_sizes = [3]
+            time_dimensions = []
+            frequencies = []
+            initial_datetime = "2025-01-01T00:00:00"
+            unit = "MW"
+            labels = ["val"]
+            """
+        err = @test_throws Quiver.DatabaseException Quiver.Binary.from_toml_content(toml)
+        @test err.value.msg ==
+              "Cannot validate: dimension name 'value' is reserved for the file's column of that name"
+    end
+
     @testset "Validation: duplicate dimension names" begin
         toml = """
-            version = "1"
+            version = "2"
             dimensions = ["row", "row"]
             dimension_sizes = [3, 2]
             time_dimensions = []
@@ -626,7 +642,7 @@ end
 
     @testset "Validation: duplicate labels" begin
         toml = """
-            version = "1"
+            version = "2"
             dimensions = ["row"]
             dimension_sizes = [3]
             time_dimensions = []
@@ -644,7 +660,7 @@ end
 
     @testset "Time validation: duplicate frequencies" begin
         toml = """
-            version = "1"
+            version = "2"
             dimensions = ["stage", "block"]
             dimension_sizes = [12, 31]
             time_dimensions = ["stage", "block"]
@@ -658,7 +674,7 @@ end
 
     @testset "Time validation: wrong frequency order" begin
         toml = """
-            version = "1"
+            version = "2"
             dimensions = ["block", "stage"]
             dimension_sizes = [31, 12]
             time_dimensions = ["block", "stage"]
@@ -677,7 +693,7 @@ end
 
     @testset "Time validation: valid yearly monthly daily hourly" begin
         toml = """
-            version = "1"
+            version = "2"
             dimensions = ["year", "month", "day", "hour"]
             dimension_sizes = [3, 12, 31, 24]
             time_dimensions = ["year", "month", "day", "hour"]
