@@ -198,7 +198,26 @@ function(quiver_add_arrow)
         # Arrow picks up a ccache/sccache it finds on PATH; only the launcher forwarded below counts.
         -DARROW_USE_CCACHE=OFF
         -DARROW_USE_SCCACHE=OFF
+        # Presets the bundled uriparser's check_function_exists(reallocarray), so it uses its own
+        # overflow-checked fallback. glibc 2.26 to 2.28 (manylinux_2_28) links the function but
+        # declares it only under _GNU_SOURCE, which uriparser does not define, and GCC 14 makes
+        # the implicit declaration an error.
+        -DHAVE_REALLOCARRAY=OFF
     )
+    if(WIN32)
+        # Arrow patches its bundled Boost with the first `patch` on PATH. On the GitHub runners,
+        # outside a bash step, that is Strawberry Perl's 2.5.9, which asserts on a patch file with
+        # LF line endings. Git for Windows ships one that works.
+        find_package(Git QUIET)
+        if(Git_FOUND)
+            get_filename_component(git_dir "${GIT_EXECUTABLE}" DIRECTORY)
+            find_program(QUIVER_GIT_PATCH patch
+                HINTS "${git_dir}/../usr/bin" "${git_dir}/../../usr/bin" NO_DEFAULT_PATH)
+            if(QUIVER_GIT_PATCH)
+                list(APPEND args "-DPATCH=${QUIVER_GIT_PATCH}")
+            endif()
+        endif()
+    endif()
     # What a child CMake cannot see. CMAKE_<LANG>_FLAGS are deliberately not forwarded: the
     # coverage job's --coverage would instrument all of Arrow.
     if(NOT CMAKE_GENERATOR MATCHES "Visual Studio")

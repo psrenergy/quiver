@@ -726,7 +726,13 @@ JS has no generator — update the hand-written symbol table in `bindings/js/src
   extraction really fails there is not reproduced: the development machine has
   `LongPathsEnabled=1`. Arrow documents GCC 12 as its floor on Linux, and the published x86_64
   natives are built with GCC 11 (manylinux2014, `scripts/build_native_linux.sh`): 27.0.0 compiles
-  there, so test a version bump in that image first. Verified on Windows (Ninja Debug, Visual
+  there, so test a version bump in that image first. Two arguments exist only for the wheel
+  build, where 27.0.0 first failed: `-DHAVE_REALLOCARRAY=OFF` presets the bundled uriparser's
+  function check (glibc 2.28 in manylinux_2_28 links `reallocarray` but declares it only under
+  `_GNU_SOURCE`, and GCC 14 makes the implicit declaration an error; reproduced and fixed in that
+  image), and on Windows `-DPATCH=` names Git's `patch.exe`, because Arrow patches Boost with the
+  first `patch` on PATH and under cibuildwheel that is Strawberry Perl's 2.5.9, which asserts on
+  the LF patch file (Boost's extraction itself succeeded there). Verified on Windows (Ninja Debug, Visual
   Studio Release, and the Dart hook's Ninja Release build from an empty cache: 25 minutes with
   other suites running, 456 Dart tests passed on the result) and in the manylinux2014 GCC 11
   image; macOS, the Xcode generator, the Dart hook off Windows, the wheel build and Linux aarch64
