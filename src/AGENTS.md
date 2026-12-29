@@ -25,7 +25,7 @@ include/quiver/binary/      # Binary subsystem headers (binary file I/O)
   dimension.h                 # Dimension struct (name, size, optional TimeProperties)
   time_properties.h           # TimeFrequency enum, TimeProperties struct
   time_constants.h            # Time dimension size constraints
-include/quiver/expression/  # Expression subsystem headers (lazy expressions on .qvr files)
+include/quiver/expression/  # Expression subsystem headers (lazy expressions on binary files)
   abstract_expression.h       # AbstractExpression base (node, get_metadata, save, aggregate, *_agents) + AggregateOperation
   expression.h                # Expression value type, + - * / operator overloads, save engine
   expression_node.h           # ExpressionNode base + concrete node classes + BroadcastOperand
@@ -84,7 +84,8 @@ src/json/                   # Internal nlohmann/json file reader; no public head
   json_read.h / json_read.cpp # Bounded UTF-8 JSON parsing behind db:read_json
 src/binary/                 # Binary C++ implementation
   binary_file.cpp             # BinaryFile class (Pimpl impl) + write registry
-  binary_utils.h              # Shared file-extension constants, day_of_year, position_in_parent
+  binary_utils.h              # Shared file-extension and column-name constants, day_of_year, position_in_parent
+  parquet_layout.h / .cpp     # The Parquet container: write_skeleton, read_footer (over Arrow's parquet module)
   csv_converter.cpp           # bin_to_csv/csv_to_bin + the file-local CSVConverter they share
   iteration.cpp               # first_dimensions/next_dimensions impls + dimension_sizes_at_values/dimension_start_at_values
   binary_metadata.cpp         # BinaryMetadata factories, serialization, validation
@@ -92,7 +93,7 @@ src/binary/                 # Binary C++ implementation
 src/expression/             # Expression C++ implementation
   expression.cpp              # Expression class, operator overloads, save engine
   expression_helpers.h        # Shared inline helpers (validation, broadcast metadata/operands, aggregation accumulators, percentile)
-  expression_file.cpp         # ExpressionFile (leaf reading from .qvr)
+  expression_file.cpp         # ExpressionFile (leaf reading from a binary file)
   expression_scalar.cpp       # ExpressionScalar (constant broadcast)
   expression_binary.cpp       # ExpressionBinary (Add/Sub/Mul/Div)
   expression_unary.cpp        # ExpressionUnary (Negate/Abs/Sqrt/Log/Exp)
@@ -810,7 +811,7 @@ Implementation conventions in `src/sandbox/`:
   databases, resolves relative paths against the database file's directory (bare-filename db paths fall back to the
   CWD at call time, mirroring `create_database_logger`), canonicalizes via `weakly_canonical`,
   and requires strict containment (candidate == root is rejected — the binary subsystem appends
-  `.qvr`/`.toml` by string concatenation). The resolved absolute path is what's forwarded
+  `.parquet`/`.csv`/`.toml` by string concatenation). The resolved absolute path is what's forwarded
   downstream, so the process CWD is irrelevant to Lua file I/O. Pattern 1 messages thread the
   public operation name. This is Sandbox policy only — the C++/Julia surfaces stay unsandboxed.
   **The `current_path`/`weakly_canonical` block is wrapped in a `try`/`catch` that re-throws as
@@ -841,8 +842,10 @@ Implementation conventions in `src/sandbox/`:
   is on the **first** path component under the database's directory: a deeper path refuses a
   directory named like the journal too, which `export_csv`'s `create_directories` would otherwise
   create, after which SQLite can never open its journal and every write fails. `written` lists the
-  suffixes the writer appends (`.qvr`/`.toml` for a binary file, `.csv` for `bin_to_csv`), so a
-  database named `study.qvr` is caught too; names compare case-folded on every platform (NTFS and
+  suffixes the writer appends (`.parquet` for a binary file, `.csv`/`.toml` for `bin_to_csv`), so a
+  database named `study.parquet` is caught too. `resolved` was made canonical before the suffix was
+  appended, so each suffixed name is resolved once more and both spellings are checked: it can be
+  another name of an existing file (a Windows 8.3 short name, a symlink). Names compare case-folded on every platform (NTFS and
   APFS match that way, and the non-existing tail of a path keeps the script's spelling), and as
   Win32 opens them: cut at the first `:` (an NTFS stream, `x::$DATA` is x and `x::$INDEX_ALLOCATION`
   makes directory x) and stripped of trailing dots and spaces (`test.db-journal.` creates the journal). It lives in `sandbox.cpp`,
@@ -1136,12 +1139,15 @@ The callback does not provide bounded XML memory; see the root design decision a
 
 ## Binary Subsystem
 
-Standalone binary file I/O layer for `.qvr` files with `.toml` metadata sidecars.
+Standalone binary file I/O layer. A binary file is one Parquet file, `path` + `.parquet`, with its
+metadata in the footer ("On-Disk Format" below); every public path is extensionless.
 Bound in **Julia and Lua** (root design decision); Lua binds these C++ classes directly via sol2 in `src/sandbox/binary.cpp` (file I/O is db-scoped and sandboxed — `db:open_file`/`db:bin_to_csv`/`db:csv_to_bin`; metadata builders under `quiver.*`; method syntax + string aggregation ops).
 
 - `BinaryFile` class (Pimpl): `open_file(path, mode, metadata?)`, `read(dims, allow_nulls = false)`, `write(data, dims)`, `get_metadata()`, `get_file_path()`
 - `bin_to_csv(path, aggregate = true)`, `csv_to_bin(path)` — free functions, the only users of the file-local
-  `CSVConverter` (anonymous namespace in `csv_converter.cpp`). Writer and reader share one definition of each text
+  `CSVConverter` (anonymous namespace in `csv_converter.cpp`). The text form of `path.parquet` is the pair
+  `path.csv` + `path.toml` (the metadata a CSV cannot carry): `bin_to_csv` writes both, `csv_to_bin` reads both
+  (`BinaryMetadata::from_toml_file`, its only caller) and writes `path.parquet`. Writer and reader share one definition of each text
   shape, so a file `bin_to_csv` writes is exactly what `csv_to_bin` checks: the column names (`header_`, built once by
   the constructor — the dimension columns, or a leading `date`/`datetime` column instead of the time dimensions when
   aggregating, then the labels), a coordinate's dimension cells (`dimension_cells`), and the comma split/join
@@ -1153,13 +1159,140 @@ Bound in **Julia and Lua** (root design decision); Lua binds these C++ classes d
   cell must parse, in the "C" locale's format; `null` is NaN), so bin → csv → bin is exact in every host locale. A bad
   cell throws `Cannot csv_to_bin: invalid float value '<v>' for label '<label>'`.
 - `BinaryMetadata` struct: `dimensions`, `initial_datetime`, `unit`, `labels`, `version`; `number_of_time_dimensions()` is derived from `dimensions` (not stored)
-  - Factories: `from_toml_content()` (and `from_toml_file()`, which reads the sidecar and calls it), `from_element()`. Both hand their eight fields to one anonymous-namespace `build_metadata(operation, ...)` in `binary_metadata.cpp`. It rejects a `dimension_sizes`/`dimensions` or `frequencies`/`time_dimensions` count mismatch before indexing either, takes each time dimension's frequency from its matched position in `time_dimensions`, and names the calling factory in its Pattern 1 errors. `from_element` does not go through TOML text. In a TOML document, an absent array reads as empty, an absent or non-string `version`/`unit`/`initial_datetime` throws naming the key, and a wrong-typed array entry throws instead of being skipped. There is no incremental builder: the two factories are the only construction path a binding reaches (C API, Julia, Lua), and they derive every time dimension's `parent_dimension_index` (the previous time dimension) and `initial_value` (from `initial_datetime`). Inside the library, `build_broadcast_metadata` (`expression_helpers.h`) still assembles `dimensions` directly.
+  - Factories: `from_toml_content()` (and `from_toml_file()`, which reads the CSV's `.toml` companion and calls it; a binary file's own metadata comes from `parquet::read_footer`), `from_element()`. Both hand their eight fields to one anonymous-namespace `build_metadata(operation, ...)` in `binary_metadata.cpp`. It rejects a `dimension_sizes`/`dimensions` or `frequencies`/`time_dimensions` count mismatch before indexing either, takes each time dimension's frequency from its matched position in `time_dimensions`, and names the calling factory in its Pattern 1 errors. `from_element` does not go through TOML text. In a TOML document, an absent array reads as empty, an absent or non-string `version`/`unit`/`initial_datetime` throws naming the key, and a wrong-typed array entry throws instead of being skipped. There is no incremental builder: the two factories are the only construction path a binding reaches (C API, Julia, Lua), and they derive every time dimension's `parent_dimension_index` (the previous time dimension) and `initial_value` (from `initial_datetime`). Inside the library, `build_broadcast_metadata` (`expression_helpers.h`) still assembles `dimensions` directly.
   - Serialization: `to_toml()`
   - Initial values: `derive_initial_values()` — the one computation of every time dimension's `initial_value` (from `initial_datetime` and the parent chain). `build_metadata` (behind both factories) calls it after `validate()`; the `ExpressionAggregate` constructor calls it on its output metadata. `to_toml()` never writes the values, so every load re-derives them. It is public for those callers, and deliberately not bound to the C API/Julia/Lua: no binding can mutate a `BinaryMetadata`.
-  - Validation: `validate()`, `validate_time_dimension_metadata()`, `validate_time_dimension_sizes()`
+  - Validation: `validate()`, `validate_time_dimension_metadata()`, `validate_time_dimension_sizes()`. `validate()` also enforces what the Parquet container needs: `version` must be `"2"` (a `"1"` document is an old `.qvr` sidecar), a dimension size fits an `int32`, the grid (`labels × 8 ×` every size) fits an `int64` byte offset, and a dimension name is non-empty, is not `label` or `value` (the two columns that follow the dimensions) and is unique ignoring ASCII case (`column_key`; DuckDB renames the later of two such columns). `to_toml()` validates, so `write_skeleton` rejects bad metadata before creating the file.
 - `Dimension` struct: `name`, `size`, optional `TimeProperties`
 - `TimeProperties` struct: `frequency`, `initial_value`, `parent_dimension_index`. `initial_value` is the dimension's coordinate at `initial_datetime` (1 for the outermost time dimension). It is **stored**, not derived on read, because `next_dimensions` and `ExpressionAggregate::compute_row` read it per cell (`first_dimensions` once per traversal). Any code that changes `dimensions` or `initial_datetime` must end with `BinaryMetadata::derive_initial_values()`.
 - `TimeFrequency` enum: `Yearly`, `Monthly`, `Weekly`, `Daily`, `Hourly`
+
+### On-Disk Format
+
+`path.parquet` is a Parquet file created, and its footer read, by `src/binary/parquet_layout.{h,cpp}` through
+Apache Arrow's parquet module (`::parquet`, aliased `pq` there because `quiver::parquet` shadows the name; root
+design decision, which also lists the rejected formats). The file holds no Thrift, compression or page encoding of
+its own: it sets writer properties, streams batches, and checks `FileMetaData`. Arrow reads and writes through
+two small stream adapters (`Sink`, `Source`) over `std::fstream`, so a path means the same file to Arrow and
+to `BinaryFile`'s own streams (Arrow's file classes read a path as UTF-8 on Windows). Two entry points, both taking the extensionless
+path: `parquet::write_skeleton(path, metadata)` and `parquet::read_footer(path)`.
+
+- **Schema**: one row per (cell, label), cells in row-major order and the label innermost. Columns, all
+  `required`: one `int32` per dimension, named after it, holding the 1-based coordinate (the `dims` values);
+  `label` (`binary`, STRING); `value` (`double`). `LABEL_COLUMN`/`VALUE_COLUMN` live in `binary_utils.h`, and
+  `BinaryMetadata::validate()` keeps dimension names from colliding with them or with each other.
+- **Written once**: `write_skeleton` creates the *whole* file at open-for-write, every value NaN, footer
+  included, so the file is valid Parquet from that moment and after every `write()`. It goes through
+  `pq::ParquetFileWriter` in batches of 2^16 rows, so no column is ever whole in memory. The dimension and label
+  chunks are dictionary-encoded (`RLE_DICTIONARY`) and Zstandard-compressed, one data page per chunk; a dimension
+  column goes through `WriteBatch` and carries min/max statistics, the label column through `WriteArrow` with a
+  `DictionaryArray` (the dictionary and its indices, so Arrow hashes no label per row) and carries none. Neither
+  is ever touched again. Creation costs about 10 s per GB of payload in Release (200 s in Debug), most of it Arrow's
+  dictionary encoder hashing each dimension value and run-length encoding the indices; Arrow has no direct
+  dictionary path for an integer column.
+- **The codec** is Zstandard at level 3 with `ZSTD_c_windowLog` 27 and `ZSTD_c_enableLongDistanceMatching`
+  (`writer_properties()`, an `arrow::util::ZstdCodecOptions`; the two parameter ids are spelled as numbers because
+  Arrow does not install `zstd.h`, and the value column gets default `CodecOptions` of its own because Arrow
+  refuses a level on an uncompressed column). It is there for the label chunk: the indices of a row group are one
+  cycle, 0 to `n_labels` - 1, repeated once per cell and bit-packed at `ceil(log2(n_labels))` bits, so a cycle
+  is `n_labels x bits / 8` bytes (56 KB at 30,000 labels, 2.5 MB at 1,000,000) and compresses only if the
+  compressor can look back that far. Snappy (and LZ4) look back 64 KB, so above about 30,000 labels the chunk did
+  not compress at all and a file was 24% to 39% larger than its payload. zstd's level alone sets a window of
+  2 MB (level 3) to 8 MB (level 19), and at a low level its hash table loses a match that far back, so both
+  parameters are needed: on the 17.7 MB label page of 100,001 labels, level 3 gives 5.7 MB, with the window
+  4.9 MB, with long-distance matching too 1.9 MB (level 9 with the window: 1.8 MB, and 3 times slower on a page
+  that does not compress).
+  2^27 is the largest window every zstd decoder accepts without being asked, and zstd shrinks it to the page.
+  Label chunk against payload, Release, Snappy then Zstandard: 0.30% and 0.003% at 10 labels, 1.4% and 0.13% at
+  1,000, 23.7% and 0.18% at 30,000, 27.3% and 0.64% at 100,000, 39.0% and 4.2% at 1,000,000. The first cycle of every row
+  group has nothing to repeat and is stored as it is, which is most of that 4.2%: a group of 1,000,000 labels
+  is 8 cells. **What it cannot fix is bit alignment.** The bit-packed
+  cycle repeats byte for byte only after `8 / gcd(8, n_labels x bits)` cycles: 1 for an `n_labels` divisible by
+  8, up to 8 for an odd one. The first cells of each row group, up to that many, stay uncompressed, and above
+  32,768 labels a group holds only `2^23 / n_labels` cells: 1.1% at 30,001 labels, 3.0% at 100,001, 3.6% at
+  131,071, 9.4% at 300,001, 7.4% at 999,999, and 29% at 1,100,001 (8 cycles to realign, 7 cells in a group; 42%
+  with Snappy). It is every count that is not a multiple of 8, not only the odd ones: 0.42% at 100,008, 0.98% at
+  100,004, 1.3% at 100,002, 3.0% at 100,001; 5.5% at 1,100,008, 9.7% at 1,100,004, 17.5% at 1,100,002. And above
+  about 1,000,000 labels the cost grows for every count, because a group holds so few cells: 9.1% at 2,000,000
+  (4 cells in a group), 17% at 4,000,000 (2 cells), 29.5% at 1,500,001 and 29.8% at 2,000,001 (45% and 48% with
+  Snappy). Only more cells per row group would lower that, at the price of the per-group memory bound. Creating a file costs about what it did: the peak working set is the same (30 MB at 1,000 labels, 161 MB at
+  100,000, 390 MB at 1,000,000), and the CPU time for 2 GiB of payload in Release went from 16-17 s to 19 s at
+  1,000 labels, from 20-21 s to 21-26 s at 100,000 and from 33-35 s to 33-42 s at 1,000,000, on a machine whose
+  repeated runs differ by that much; wall-clock time followed the disk (15 to 120 s for either build). Without
+  long-distance matching level 3 was no faster and left 100,001 labels at 8.2% of the payload instead of 3.2%;
+  level 9 matched the sizes at 1.5 to 2 times the CPU. The dimension chunks are tiny under either codec, so one
+  codec serves all three columns.
+- **The value chunk** of each row group is a single `PLAIN`, uncompressed V1 data page with no statistics and no
+  CRC (`writer_properties()`: unlimited `data_pagesize` and `max_rows_per_page`, no dictionary, no statistics, no
+  page index, no size statistics). Its payload is not aligned: Arrow has no way to pad before a page, so the
+  multiple-of-8 start the hand-written writer gave it is gone. The payload is the raw
+  little-endian doubles of whole records (a record is the `labels.size()` doubles of one cell) — the same bytes
+  the `.qvr` held — and `write()` overwrites them in place through a read/write stream. Do not add statistics,
+  a checksum, compression or nullability to it: each one either goes stale on a patch or moves the offsets.
+  NaN stays the null (`read(dims, allow_nulls = false)` throws on one).
+- **Row groups**: `cells_per_group = min(cells, max(floor, 2^20 / n_labels))`, with
+  `floor = clamp(2^23 / n_labels, 1, 256)`. About 2^20 rows per group; the 256-cell floor is there because a
+  dictionary is per column chunk, so with very many labels a group of few cells would be mostly label names. The
+  floor yields above 32,768 labels, where it would make a value page larger than 64 MiB: Arrow holds a page in
+  memory until the chunk is closed, so the row group, not the file, bounds the writer's memory (a single record
+  larger than 64 MiB is its own group). Measured peak working set of `quiver_cli` creating a file, Release, the
+  Lua label table included: 24 MB at 10 labels, 100 MB at 32,768, 148 MB at 40,000, 382 MB at 1,000,000 (the
+  hand-written writer: 16, 41, 63 and 299 MB). Every group holds that many whole records, the last possibly fewer. A
+  group whose value page would reach 2 GiB (a page size is an `i32`) is refused with Pattern 1
+  `Cannot open_file: a row group of ...`; that now takes a single record of 2^28 labels, so no test reaches it.
+- **The offset table**: `Layout{cells_per_group, payload_offsets}` — per row group, the file offset of its first
+  double: `data_page_offset + total_compressed_size - rows * 8` from Arrow's metadata (`payload_offset`), the
+  last `rows * 8` bytes of a chunk that is one uncompressed page. A page header's size varies with the row
+  count, so the offsets are a table, not arithmetic.
+  `BinaryFile::calculate_file_position` is `payload_offsets[cell / cells_per_group] + (cell % cells_per_group) *
+  labels.size() * 8`, with `cell` the row-major index. A writer gets the table from `write_skeleton`, a reader
+  from `read_footer`.
+- **Footer**: the metadata's `to_toml()` text under the key-value key `quiver` (`METADATA_KEY`), and
+  `created_by = "quiver <version>"` (`QUIVER_VERSION`, a per-source compile definition in `src/CMakeLists.txt`).
+  There is no `.toml` beside a `.parquet`.
+- **Open-for-read validation**: `read_footer` decides from the footer and the file's first four bytes alone (`pq::ParquetFileReader::Open`, which
+  reads nothing else, then `metadata()`) that the file
+  is what `write_skeleton` produces, and builds the offset
+  table from it. It requires: a footer Arrow decodes (anything else, a truncated or non-Parquet file included,
+  is `...: it is not a valid Parquet file: <Arrow's message>`); the leading magic `PAR1` (Arrow checks only the
+  trailing one); the `quiver` key,
+  holding metadata that passes `from_toml_content`; a flat schema of the dimensions (by name, in order), then
+  `label`, then a `required double` `value`; a row count equal to the grid; row groups of one size (the last may
+  be shorter) of whole records, one chunk per column; and for every value chunk — uncompressed, `PLAIN`, no
+  dictionary, no min/max, one data page (`rows` values, and at most `MAX_PAGE_HEADER_BYTES` = 32 bytes beyond
+  `rows * 8`: Arrow's header is 19 to 31 bytes and two pages take at least 38), inside the file, starting exactly
+  where the label chunk of its row group ends (nothing reads the page header, so a wrong `data_page_offset` would
+  otherwise read as wrong values with no error); and last,
+  `created_by` starting with `quiver ` — pyarrow can be told to write this whole layout, and the check comes
+  last so that a re-saved file is still refused for what is wrong with its layout. The page check is a bound,
+  not the exact header size the hand-written reader compared against: a forged file whose single page header
+  carries a CRC would pass it. Any miss is Pattern 1
+  `Cannot open_file: '<path>.parquet' is not a Quiver binary file: <reason>`; a missing file is
+  `File not found: <path>.parquet`. So a Parquet file from another writer is rejected even when it carries the
+  `quiver` key — a file another tool re-saved comes back with `value` compressed or dictionary-encoded, with
+  statistics, or in several pages (the pyarrow-written `tests/fixtures/parquet_*.parquet`). A hostile footer is
+  Arrow's to survive, within two limits `validated_footer` sets on its `ReaderProperties`, because Arrow decodes
+  the whole footer before any check here runs. The Thrift **container** limit is
+  `max(256, file size / 4 MiB + 2)`: a full row group is at least 2^19 rows, so a file cannot hold more row groups
+  than that, and no other list of a Quiver footer is longer; the floor of 256 also covers the schema list (the root,
+  the dimensions, `label`, `value`), so `write_skeleton` refuses more than 253 dimensions with Pattern 1
+  `Cannot open_file: <n> dimensions exceed the 253 a binary file can have` (a `ponytail:` comment marks the pair). With Arrow's default of
+  1,000,000, 21 MB of minimal column chunks decoded into 4.8 GB before the file was refused; now that file is
+  refused at 34 MB peak, and the worst input for the new limit (256 row groups of 256 chunks, 199 KB) costs
+  143 MB in a Debug build. The bound grows with the file size, so it is weak for a hostile file of many GB. The
+  Thrift **string** limit is the file size: the metadata TOML holds every label, and Arrow's default of 100 MB
+  refused a file of 1,900,000 labels that `write_skeleton` had just written. The container limit is tested
+  (`GarbageFileIsRejected`, `DimensionCountIsLimitedToWhatTheReaderAccepts`); the string limit and that reopen
+  are not (a 176 MB file), they were run by hand. A `std::bad_alloc` from Arrow is not mapped to
+  the `not a Quiver binary file` message.
+- **The reader ignores the label and dimension columns.** It never decodes a dictionary page, a compressed block or
+  a page header: labels and coordinates come from the footer's metadata, values from the offset table. Those
+  columns exist for other readers, and the C++ suites therefore pass whatever their bytes are —
+  `tests/fixtures/check_parquet.py` (pyarrow and DuckDB; run by `ci.yml`'s `build` job on its `ubuntu-24.04`
+  legs, in no local suite) is the only check of them.
+- `BinaryFile::go_to_position` also seeks when the direction changes (`last_operation`): a writer is one
+  read/write stream, and without a seek between a write and a read the stream returns bytes that were never in
+  the file and drops the next write.
 
 ### Time Coordinates
 
@@ -1190,7 +1323,7 @@ Free functions in `quiver::` for traversing the dimension space of a `BinaryMeta
 - `dimension_sizes_at_values(meta, values)` — per-dim actual sizes at a coordinate vector. Used by `next_dimensions()` and `ExpressionAggregate` to size variable-length time-dim iteration windows.
 - `dimension_start_at_values(meta, values, index)` — where dimension `index` starts at that coordinate: its `initial_value` if it is a time dim and **every** time ancestor on the `parent_dimension_index` chain is at its own `initial_value` (the period the file starts in), else `1`. It is the only place the mid-period start rule is written: `next_dimensions()` and `ExpressionAggregate::compute_row` both call it, so an aggregate reduces over `[dimension_start_at_values, dimension_sizes_at_values]`, exactly the cells the traversal visits — except when the reduced dimension is the outermost time dimension, whose window `[1, size]` also reads the first period's cells before `initial_datetime` (never written, so NaN, and skipped). Checking only the immediate parent (the old rule, which both places had) restarted every later March of a `yearly × monthly × daily` file starting 2025-03-15 at day 15.
 
-Used by `Expression::save()`, `bin_to_csv` and `csv_to_bin` — single source of truth for `.qvr` traversal.
+Used by `Expression::save()`, `bin_to_csv` and `csv_to_bin` — single source of truth for binary file traversal.
 
 ### Write Registry
 
@@ -1206,20 +1339,20 @@ Profiled with 480×500×31 dimensions (~7.3M read/write calls). Main hot-path co
 
 ## Expression Subsystem
 
-Lazy expressions over `.qvr` binary files. Build a DAG using `+ - * /` operator overloads (binary and unary minus) and unary math free functions, materialize via `save()`. Bound in **Julia and Lua** (root design decision); Lua binds these C++ classes directly via sol2 in `src/sandbox/expression.cpp` (`quiver.*` namespace + method syntax + string aggregation ops; `save` on a file or an expression is sandboxed to the database directory).
+Lazy expressions over binary files. Build a DAG using `+ - * /` operator overloads (binary and unary minus) and unary math free functions, materialize via `save()`. Bound in **Julia and Lua** (root design decision); Lua binds these C++ classes directly via sol2 in `src/sandbox/expression.cpp` (`quiver.*` namespace + method syntax + string aggregation ops; `save` on a file or an expression is sandboxed to the database directory).
 
 ```cpp
 auto a = BinaryFile::open_file("a", 'r');
 auto b = BinaryFile::open_file("b", 'r');
 Expression result = abs((a + b) * 2.0 - sqrt(Expression(a)));
-result.save("output");  // writes output.qvr + output.toml
+result.save("output");  // writes output.parquet
 ```
 
 - `AbstractExpression` base and `Expression` value type (headers `quiver/expression/abstract_expression.h`, `quiver/expression/expression.h`):
   - `AbstractExpression` has one pure virtual, `node()` (the root node). `Expression` (final) returns its `node_`; `BinaryFile::node()` returns a fresh path-based `ExpressionFile` leaf on every call, so an expression never opens, closes or reads through the caller's handle. `save`, `aggregate`, `aggregate_agents`, `select_agents` and `rename_agents` are non-virtual members of `AbstractExpression`, so a `BinaryFile` has them; `save` holds the root node in a local while it runs (a file's leaf is a temporary).
   - Constructors: `explicit Expression(const AbstractExpression&)` (a BinaryFile or another expression; copy-initialization from a file does not compile), `explicit Expression(shared_ptr<ExpressionNode>)`
   - Accessor: `get_metadata()`, virtual on `AbstractExpression`, whose base body returns the node's metadata; `BinaryFile` overrides it to return the handle's in-memory metadata.
-  - Materialize: `save(path)` — iterates via `first_dimensions`/`next_dimensions`, calls `compute_row()` per cell, writes to a new `.qvr`. Throws if `path` collides (after `weakly_canonical`) with any input file in the DAG.
+  - Materialize: `save(path)` — iterates via `first_dimensions`/`next_dimensions`, calls `compute_row()` per cell, writes to a new binary file. Throws if `path` collides (after `weakly_canonical`) with any input file in the DAG.
   - Aggregation: `aggregate(dimension, op, [parameter])` collapses a dimension; `aggregate_agents(op, [parameter])` collapses the label axis. `op` is `quiver::AggregateOperation` (`Sum / Mean / Min / Max / Percentile`) for both; `ExpressionAggregate::Operation` and `ExpressionAggregateAgents::Operation` are aliases of it, not second enums. `Percentile` requires a `parameter` fraction in `[0, 1]`; nullary ops reject `parameter`.
   - Label-axis projection: `select_agents(labels)` keeps (and may reorder) a chosen subset of operand labels; `rename_agents(mapping)` rewrites labels in place via a partial `{old: new}` map. Both validate eagerly: `select_agents` throws if any requested label is absent; `rename_agents` throws on duplicate keys or unknown keys, and `BinaryMetadata::validate()` rejects renames that produce duplicate output labels.
 - Operator overloads (12 binary + 1 unary): `+ - * /` × {expr+expr, expr+double, double+expr}, plus unary `-expr`.
@@ -1229,7 +1362,7 @@ result.save("output");  // writes output.qvr + output.toml
 - Free function `ifelse(cond, then_value, else_value)` selects per-element: NaN cond → NaN; `cond != 0` → `then_value`; else → `else_value`. `then` and `else` units must match; `cond`'s unit is ignored.
 - `ExpressionNode` hierarchy (header `quiver/expression/expression_node.h`):
   - `ExpressionNode` (abstract): `metadata()`, `compute_row(dims, out)`, `collect_input_files(out)` (used by `save()` for the output-path collision check and input open/close lifecycle)
-  - `ExpressionFile`: the leaf for a `.qvr`, built from a path (`BinaryFile::node()` makes a fresh one per call). It reads the `.toml` once at construction and owns a private, unopened `BinaryFile` that `save()` opens read-only and closes on exit (`collect_input_files` hands it to `save`), never the caller's handle; `compute_row` reuses a mutable dimension map across calls, so an instance is not thread-safe.
+  - `ExpressionFile`: the leaf for a binary file, built from a path (`BinaryFile::node()` makes a fresh one per call). It reads the file's footer (`parquet::read_footer`) once at construction for the metadata and owns a private, unopened `BinaryFile` that `save()` opens read-only and closes on exit (`collect_input_files` hands it to `save`), never the caller's handle; `compute_row` reuses a mutable dimension map across calls, so an instance is not thread-safe.
   - `ExpressionScalar`: broadcasts a constant across the operand's label space.
   - `ExpressionBinary`: combines two operands with `ExpressionBinary::Operation::{Add,Subtract,Multiply,Divide,Gt,Lt,Gte,Lte,Eq,Neq,And,Or}` (nested enum). Arithmetic ops compute `lhs op rhs`; the six comparisons and the two logical ops (`And`/`Or`, nonzero-is-true) return `1.0`/`0.0` and propagate a NaN operand as NaN. Logical ops skip unit-match validation and emit a unitless result (a small `is_logical(op)` branch in the constructor); comparisons/arithmetic keep the full unit-match check. Constructor pre-computes broadcast metadata (`build_broadcast_metadata({&lhs, &rhs}, lhs)`, see the broadcast-metadata bullet below) and one `BroadcastOperand` per operand (index translation tables + reusable buffers, built by `make_broadcast_operand` and driven per row by `compute_broadcast_operand_row` — both shared with `ExpressionTernary` via `expression_helpers.h`). The `apply(Operation, double, double)` operation-dispatch is a private static member.
   - `ExpressionUnary`: applies a single-operand function with `ExpressionUnary::Operation::{Negate,Abs,Sqrt,Log,Exp,Not}` (nested enum). For the math ops `metadata()` returns the operand's metadata unchanged (no dimensional analysis — `sqrt(MW)` stays as `MW`); `Not` is logical negation (nonzero→0, 0→1, NaN propagates) and returns a **unitless** boolean via a dedicated `output_meta_` member. Constructor pre-allocates a reusable `operand_row_buf_`. Lets IEEE-754 NaN/inf propagate naturally (`sqrt(-1) → NaN`, `log(0) → -inf`); no NaN special-casing. The `apply(Operation, double)` operation-dispatch is a private static member.

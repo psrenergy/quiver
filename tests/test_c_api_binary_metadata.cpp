@@ -10,7 +10,7 @@
 // The C API builds metadata only through its two factories (from_toml / from_element); tests that
 // just need a valid handle take it from this TOML.
 static const char* const VALID_TOML = R"(
-version = "1"
+version = "2"
 dimensions = ["stage", "block"]
 dimension_sizes = [4, 31]
 time_dimensions = ["stage", "block"]
@@ -63,7 +63,7 @@ TEST(BinaryCApiMetadata, GetDimensionOutOfRange) {
 
 TEST(BinaryCApiMetadata, GetNumberOfTimeDimensions) {
     const char* toml = R"(
-version = "1"
+version = "2"
 dimensions = ["stage", "block"]
 dimension_sizes = [4, 31]
 time_dimensions = ["stage", "block"]
@@ -89,7 +89,7 @@ labels = ["plant_1", "plant_2"]
 
 TEST(BinaryCApiMetadata, TomlRoundTrip) {
     const char* toml_input = R"(
-version = "1"
+version = "2"
 dimensions = ["stage", "block"]
 dimension_sizes = [4, 31]
 time_dimensions = ["stage", "block"]
@@ -111,7 +111,7 @@ labels = ["plant_1", "plant_2"]
 
     char* version = nullptr;
     EXPECT_EQ(quiver_binary_metadata_get_version(md, &version), QUIVER_OK);
-    EXPECT_STREQ(version, "1");
+    EXPECT_STREQ(version, "2");
     quiver_database_free_string(version);
 
     size_t dim_count = 0;
@@ -145,7 +145,7 @@ TEST(BinaryCApiMetadata, FromElement) {
     quiver_element_t* el = nullptr;
     ASSERT_EQ(quiver_element_create(&el), QUIVER_OK);
 
-    quiver_element_set_string(el, "version", "1");
+    quiver_element_set_string(el, "version", "2");
     quiver_element_set_string(el, "initial_datetime", "2025-01-01T00:00:00");
     quiver_element_set_string(el, "unit", "MW");
 
@@ -171,6 +171,28 @@ TEST(BinaryCApiMetadata, FromElement) {
 
     quiver_binary_metadata_free(md);
     quiver_element_destroy(el);
+}
+
+// A dimension is a column of the file: the names of its own columns are taken, and names are unique
+// ignoring ASCII case.
+TEST(BinaryCApiMetadata, DimensionNameErrorMessages) {
+    const auto from_dimensions = [](const std::string& dimensions) {
+        const std::string toml = "version = \"2\"\ndimensions = " + dimensions +
+                                 "\ndimension_sizes = [3, 2]\ntime_dimensions = []\nfrequencies = []\n"
+                                 "initial_datetime = \"2025-01-01T00:00:00\"\nunit = \"MW\"\nlabels = [\"val\"]\n";
+        quiver_binary_metadata_t* md = nullptr;
+        EXPECT_EQ(quiver_binary_metadata_from_toml(toml.c_str(), &md), QUIVER_ERROR);
+        return std::string(quiver_get_last_error());
+    };
+    EXPECT_EQ(
+        from_dimensions(R"(["row", "Label"])"),
+        "Cannot validate: dimension name 'Label' is reserved for the file's column of that name"
+    );
+    EXPECT_EQ(
+        from_dimensions(R"(["Stage", "stage"])"),
+        "Dimension names must be unique, duplicate: 'Stage' ('stage' differs only in case)"
+    );
+    EXPECT_EQ(from_dimensions(R"(["row", ""])"), "Cannot validate: dimension at index 1 has an empty name");
 }
 
 // ============================================================================
@@ -251,7 +273,7 @@ TEST(BinaryCApiMetadata, InvalidToml) {
 
 TEST(BinaryCApiMetadata, InvalidFrequency) {
     const char* toml = R"(
-version = "1"
+version = "2"
 dimensions = ["stage"]
 dimension_sizes = [4]
 time_dimensions = ["stage"]
@@ -270,7 +292,7 @@ labels = ["val"]
 
 TEST(BinaryCApiMetadata, InvalidInitialDatetime) {
     const char* toml = R"(
-version = "1"
+version = "2"
 dimensions = ["row"]
 dimension_sizes = [3]
 time_dimensions = []
@@ -297,7 +319,7 @@ TEST(BinaryCApiMetadata, FreeStringArrayNull) {
 
 TEST(BinaryCApiMetadata, FreeStringArrayExplicit) {
     const char* toml = R"(
-version = "1"
+version = "2"
 dimensions = ["row"]
 dimension_sizes = [3]
 time_dimensions = []
@@ -348,7 +370,7 @@ TEST(BinaryCApiMetadata, AllTimeFrequencies) {
         SCOPED_TRACE(tc.name);
         // A lone time dimension is the outermost one, so its size is unconstrained for every frequency.
         const std::string toml = std::string(R"(
-version = "1"
+version = "2"
 dimensions = ["t"]
 dimension_sizes = [10]
 time_dimensions = ["t"]
@@ -376,7 +398,7 @@ labels = ["val"]
 
 TEST(BinaryCApiMetadata, MultipleDimensions) {
     const char* toml = R"(
-version = "1"
+version = "2"
 dimensions = ["x", "y", "z"]
 dimension_sizes = [10, 20, 30]
 time_dimensions = []
@@ -414,7 +436,7 @@ labels = ["val"]
 
 TEST(BinaryCApiMetadata, MixedDimensionsAndTimeDimensions) {
     const char* toml = R"(
-version = "1"
+version = "2"
 dimensions = ["stage", "scenario"]
 dimension_sizes = [4, 5]
 time_dimensions = ["stage"]
@@ -461,7 +483,7 @@ TEST(BinaryCApiMetadata, FromElementMissingRequiredField) {
     ASSERT_EQ(quiver_element_create(&el), QUIVER_OK);
 
     // Only set version, missing dimensions, dimension_sizes, etc.
-    quiver_element_set_string(el, "version", "1");
+    quiver_element_set_string(el, "version", "2");
 
     quiver_binary_metadata_t* md = nullptr;
     EXPECT_EQ(quiver_binary_metadata_from_element(el, &md), QUIVER_ERROR);
@@ -474,7 +496,7 @@ TEST(BinaryCApiMetadata, FromElementMissingRequiredField) {
 TEST(BinaryCApiMetadata, FromElementDimensionSizesCountMismatch) {
     quiver_element_t* el = nullptr;
     ASSERT_EQ(quiver_element_create(&el), QUIVER_OK);
-    quiver_element_set_string(el, "version", "1");
+    quiver_element_set_string(el, "version", "2");
     quiver_element_set_string(el, "initial_datetime", "2025-01-01T00:00:00");
     quiver_element_set_string(el, "unit", "MW");
     const char* dims[] = {"row", "col"};
@@ -497,7 +519,7 @@ TEST(BinaryCApiMetadata, FromElementDimensionSizesCountMismatch) {
 
 TEST(BinaryCApiMetadata, FromTomlFrequenciesCountMismatch) {
     const char* toml = R"(
-version = "1"
+version = "2"
 dimensions = ["stage", "block"]
 dimension_sizes = [4, 31]
 time_dimensions = ["stage", "block"]
@@ -516,7 +538,7 @@ labels = ["val"]
 
 TEST(BinaryCApiMetadata, FromTomlMissingKeyNamesTheKey) {
     const char* toml = R"(
-version = "1"
+version = "2"
 dimensions = ["row"]
 dimension_sizes = [3]
 initial_datetime = "2025-01-01T00:00:00"
@@ -530,7 +552,7 @@ labels = ["val"]
 
 TEST(BinaryCApiMetadata, FromTomlWrongTypedEntry) {
     const char* toml = R"(
-version = "1"
+version = "2"
 dimensions = ["row", "col"]
 dimension_sizes = [3, "2"]
 initial_datetime = "2025-01-01T00:00:00"
@@ -549,7 +571,7 @@ labels = ["val"]
 
 TEST(BinaryCApiMetadata, TimeDimensionsChainToPreviousTimeDimension) {
     const char* toml = R"(
-version = "1"
+version = "2"
 dimensions = ["month", "scenario", "day"]
 dimension_sizes = [12, 3, 31]
 time_dimensions = ["month", "day"]

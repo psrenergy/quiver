@@ -21,7 +21,7 @@ protected:
         schema = VALID_SCHEMA("collections.sql");
     }
 
-    // .qvr I/O goes through std::fstream, which accepts forward slashes on Windows; using them
+    // .parquet I/O goes through std::fstream, which accepts forward slashes on Windows; using them
     // avoids escaping backslashes inside the embedded Lua string literals.
     static std::string lp(const std::string& p) {
         std::string r = p;
@@ -43,7 +43,7 @@ TEST_F(SandboxBinaryTest, MetadataBuilderAndAccessors) {
     quiver::Sandbox sandbox(db);
     sandbox.run(R"(
         local md = quiver.metadata{
-            version = "1",
+            version = "2",
             initial_datetime = "2025-01-01T00:00:00",
             unit = "MW",
             labels = {"plant_1", "plant_2"},
@@ -53,7 +53,7 @@ TEST_F(SandboxBinaryTest, MetadataBuilderAndAccessors) {
             frequencies = {"monthly", "daily"},
         }
         assert(md:get_unit() == "MW", "unit mismatch")
-        assert(md:get_version() == "1", "version mismatch")
+        assert(md:get_version() == "2", "version mismatch")
 
         local labels = md:get_labels()
         assert(#labels == 2, "label count")
@@ -73,6 +73,28 @@ TEST_F(SandboxBinaryTest, MetadataBuilderAndAccessors) {
         local toml = md:to_toml()
         assert(type(toml) == "string" and #toml > 0, "toml non-empty")
     )");
+}
+
+// The core's new rejections reach a script with their messages: a reserved dimension name, a Parquet file
+// Quiver did not write (pyarrow re-saved it, tests/fixtures/generate_parquet.py), a missing file.
+TEST_F(SandboxBinaryTest, CoreRejectionsReachTheScript) {
+    auto db = quiver::Database::from_schema(db_path(), schema);
+    quiver::Sandbox sandbox(db);
+    expect_sandbox_error(
+        sandbox,
+        "quiver.metadata{ initial_datetime='2025-01-01T00:00:00', unit='x', labels={'v'},"
+        " dimensions={'label'}, dimension_sizes={3} }",
+        "Cannot validate: dimension name 'label' is reserved for the file's column of that name"
+    );
+
+    fs::copy_file(SCHEMA_PATH("fixtures/parquet_resaved.parquet"), sandbox_path / "resaved.parquet");
+    expect_sandbox_error(
+        sandbox,
+        "db:open_file('resaved', 'r')",
+        "resaved.parquet' is not a Quiver binary file: the value chunk of row group 1 is not PLAIN and uncompressed"
+    );
+    expect_sandbox_error(sandbox, "db:open_file('missing', 'r')", "File not found: ");
+    expect_sandbox_error(sandbox, "db:open_file('missing', 'r')", "missing.parquet");
 }
 
 TEST_F(SandboxBinaryTest, WriteReadRoundTrip) {
@@ -96,7 +118,7 @@ TEST_F(SandboxBinaryTest, WriteReadRoundTrip) {
         assert(md2:get_unit() == 'MW', 'roundtrip unit')
         r:close()
     )");
-    EXPECT_TRUE(fs::exists(sandbox_path / "bin_a.qvr"));
+    EXPECT_TRUE(fs::exists(sandbox_path / "bin_a.parquet"));
 }
 
 TEST_F(SandboxBinaryTest, AllowNullsReadsNaN) {
@@ -241,7 +263,8 @@ TEST_F(SandboxBinaryTest, CsvRoundTrip) {
 TEST_F(SandboxBinaryTest, CsvToBinRejectsTrailingGarbage) {
     auto db = quiver::Database::from_schema(db_path(), schema);
     quiver::Sandbox sandbox(db);
-    sandbox.run(md1() + "local f = db:open_file('bin_a', 'w', md)\nf:close()\n");  // writes bin_a.toml
+    // bin_to_csv leaves the .toml companion csv_to_bin reads; the CSV it wrote is replaced below.
+    sandbox.run(md1() + "db:open_file('bin_a', 'w', md):close()\ndb:bin_to_csv('bin_a')\n");
     {
         std::ofstream csv(sandbox_path / "bin_a.csv");
         csv << "row,v\n1,9.99abc\n2,1\n3,1\n";
@@ -256,8 +279,8 @@ TEST_F(SandboxBinaryTest, CsvToBinRejectsTrailingGarbage) {
 TEST_F(SandboxBinaryTest, CsvToBinShortRowReportsLine) {
     auto db = quiver::Database::from_schema(db_path(), schema);
     quiver::Sandbox sandbox(db);
-    // Opening a writer leaves the .toml sidecar csv_to_bin reads. Lua has no io, so the CSV is written here.
-    sandbox.run(md1() + "db:open_file('bin_a', 'w', md):close()\n");
+    // bin_to_csv leaves the .toml companion csv_to_bin reads. Lua has no io, so the CSV is replaced here.
+    sandbox.run(md1() + "db:open_file('bin_a', 'w', md):close()\ndb:bin_to_csv('bin_a')\n");
     {
         std::ofstream csv(sandbox_path / "bin_a.csv");
         csv << "row,v\n1\n";
@@ -338,7 +361,7 @@ TEST_F(SandboxBinaryTest, MetadataFromTomlRejectsWrongTypedEntry) {
         sandbox,
         R"lua(
         quiver.metadata_from_toml([[
-version = "1"
+version = "2"
 dimensions = ["row", 2]
 dimension_sizes = [3, 2]
 initial_datetime = "2025-01-01T00:00:00"
@@ -369,8 +392,8 @@ TEST_F(SandboxBinaryTest, RelativePathResolvesAgainstDbDir) {
     auto db = quiver::Database::from_schema(db_path(), schema);
     quiver::Sandbox sandbox(db);
     sandbox.run(md1() + "local f = db:open_file('bin_rel', 'w', md)\nf:write({1.0}, {row=1})\nf:close()\n");
-    EXPECT_TRUE(fs::exists(sandbox_path / "bin_rel.qvr"));
-    EXPECT_FALSE(fs::exists(fs::current_path() / "bin_rel.qvr"));
+    EXPECT_TRUE(fs::exists(sandbox_path / "bin_rel.parquet"));
+    EXPECT_FALSE(fs::exists(fs::current_path() / "bin_rel.parquet"));
 }
 
 TEST_F(SandboxBinaryTest, SubdirectoryAllowed) {
@@ -378,7 +401,7 @@ TEST_F(SandboxBinaryTest, SubdirectoryAllowed) {
     auto db = quiver::Database::from_schema(db_path(), schema);
     quiver::Sandbox sandbox(db);
     sandbox.run(md1() + "local f = db:open_file('sub/bin', 'w', md)\nf:write({1.0}, {row=1})\nf:close()\n");
-    EXPECT_TRUE(fs::exists(sandbox_path / "sub" / "bin.qvr"));
+    EXPECT_TRUE(fs::exists(sandbox_path / "sub" / "bin.parquet"));
 }
 
 TEST_F(SandboxBinaryTest, AbsoluteInsideAccepted) {
@@ -386,7 +409,7 @@ TEST_F(SandboxBinaryTest, AbsoluteInsideAccepted) {
     quiver::Sandbox sandbox(db);
     const std::string abs_inside = lp((sandbox_path / "abs_inside").string());
     sandbox.run(md1() + "local f = db:open_file('" + abs_inside + "', 'w', md)\nf:write({1.0}, {row=1})\nf:close()\n");
-    EXPECT_TRUE(fs::exists(sandbox_path / "abs_inside.qvr"));
+    EXPECT_TRUE(fs::exists(sandbox_path / "abs_inside.parquet"));
 }
 
 TEST_F(SandboxBinaryTest, DotDotEscapeThrows) {
@@ -411,8 +434,8 @@ TEST_F(SandboxBinaryTest, AbsoluteOutsideThrows) {
 }
 
 TEST_F(SandboxBinaryTest, RootItselfRejected) {
-    // The root directory itself must be rejected: the subsystem appends ".qvr" by string
-    // concatenation, so the root would produce "<root>.qvr" outside the sandbox.
+    // The root directory itself must be rejected: the subsystem appends ".parquet" by string
+    // concatenation, so the root would produce "<root>.parquet" outside the sandbox.
     auto db = quiver::Database::from_schema(db_path(), schema);
     quiver::Sandbox sandbox(db);
     expect_sandbox_error(sandbox, md1() + "db:open_file('.', 'w', md)\n", "escapes the database directory");

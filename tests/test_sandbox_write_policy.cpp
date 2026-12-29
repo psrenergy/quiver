@@ -5,6 +5,11 @@
 #include <utility>
 #include <vector>
 
+// ShortNameOfTheDatabaseFileIsRefused asks Windows for a file's 8.3 short name.
+#ifdef _WIN32
+#include <windows.h>
+#endif
+
 namespace fs = std::filesystem;
 
 // The write half of the Lua file sandbox: on top of resolve_sandbox_path's containment, a Lua
@@ -19,7 +24,7 @@ protected:
     }
 
     // Builds, in a read-write session, what the tests read back: a populated database, a CSV
-    // file and a binary file (bin_a.qvr / bin_a.toml).
+    // file and a binary file (bin_a.parquet).
     void seed() const {
         auto db = quiver::Database::from_schema(db_path(), schema);
         db.create_element("Configuration", quiver::Element().set("label", "Config"));
@@ -119,11 +124,11 @@ TEST_F(SandboxWritePolicyTest, DatabaseFileMatchIgnoresCase) {
 
 // A binary writer appends its extensions, so a database named like its output is refused too.
 TEST_F(SandboxWritePolicyTest, BinaryWritersCheckTheFilesTheyCreate) {
-    const auto qvr_db = (sandbox_path / "study.qvr").string();
+    const auto parquet_db = (sandbox_path / "study.parquet").string();
     {
-        auto db = quiver::Database::from_schema(qvr_db, schema);
+        auto db = quiver::Database::from_schema(parquet_db, schema);
     }
-    auto db = quiver::Database(qvr_db);
+    auto db = quiver::Database(parquet_db);
     quiver::Sandbox sandbox(db);
     expect_sandbox_error(
         sandbox,
@@ -132,7 +137,61 @@ TEST_F(SandboxWritePolicyTest, BinaryWritersCheckTheFilesTheyCreate) {
         "Cannot open_file: path 'study' is the database file or one of its journals"
     );
     expect_sandbox_error(sandbox, "db:csv_to_bin('study')", "Cannot csv_to_bin: path 'study' is the database file");
+    expect_sandbox_error(
+        sandbox,
+        "local md = quiver.metadata{ initial_datetime='2025-01-01T00:00:00', unit='x',"
+        " labels={'v'}, dimensions={'row'}, dimension_sizes={3} }\n"
+        "local f = db:open_file('bin_a', 'w', md)\n"
+        "f:close()\n"
+        "db:open_file('bin_a', 'r'):save('study')",
+        "Cannot save: path 'study' is the database file or one of its journals"
+    );
 }
+
+// bin_to_csv writes the CSV and its .toml companion, so a database named like either is refused.
+TEST_F(SandboxWritePolicyTest, BinToCsvChecksBothFilesItCreates) {
+    for (const std::string extension : {".csv", ".toml"}) {
+        const auto named_db = (sandbox_path / ("study" + extension)).string();
+        {
+            auto db = quiver::Database::from_schema(named_db, schema);
+        }
+        auto db = quiver::Database(named_db);
+        quiver::Sandbox sandbox(db);
+        expect_sandbox_error(
+            sandbox,
+            "db:bin_to_csv('study')",
+            "Cannot bin_to_csv: path 'study' is the database file or one of its journals"
+        );
+    }
+}
+
+#ifdef _WIN32
+// A binary writer names its files by appending to the path, after the path was made canonical, and a
+// file's 8.3 short name ("STUDYD~1.CSV") is another name of it that no comparison of names sees.
+// bin_to_csv('STUDYD~1') truncated a database named studydatabase.csv.
+TEST_F(SandboxWritePolicyTest, ShortNameOfTheDatabaseFileIsRefused) {
+    const auto long_db = sandbox_path / "studydatabase.csv";
+    {
+        auto db = quiver::Database::from_schema(long_db.string(), schema);
+    }
+    wchar_t short_path[MAX_PATH];
+    const auto length = GetShortPathNameW(long_db.c_str(), short_path, MAX_PATH);
+    const auto short_stem = fs::path(std::wstring(short_path, length)).stem().string();
+    if (length == 0 || length >= MAX_PATH || short_stem == "studydatabase") {
+        GTEST_SKIP() << "this volume generates no 8.3 short names";
+    }
+    const auto size_before = fs::file_size(long_db);
+
+    auto db = quiver::Database(long_db.string());
+    quiver::Sandbox sandbox(db);
+    expect_sandbox_error(
+        sandbox,
+        "db:bin_to_csv('" + short_stem + "')",
+        "Cannot bin_to_csv: path '" + short_stem + "' is the database file or one of its journals"
+    );
+    EXPECT_EQ(fs::file_size(long_db), size_before);
+}
+#endif
 
 TEST_F(SandboxWritePolicyTest, NamesThatOnlyShareThePrefixAreWritable) {
     seed();
@@ -169,8 +228,8 @@ TEST_F(SandboxWritePolicyTest, ReadOnlyDatabaseRefusesEveryWriter) {
     }
     EXPECT_FALSE(fs::exists(sandbox_path / "out.csv"));
     EXPECT_FALSE(fs::exists(sandbox_path / "bin_a.csv"));
-    EXPECT_FALSE(fs::exists(sandbox_path / "bin_b.qvr"));
-    EXPECT_FALSE(fs::exists(sandbox_path / "out.qvr"));
+    EXPECT_FALSE(fs::exists(sandbox_path / "bin_b.parquet"));
+    EXPECT_FALSE(fs::exists(sandbox_path / "out.parquet"));
 }
 
 TEST_F(SandboxWritePolicyTest, ReadOnlyDatabaseStillReadsFiles) {

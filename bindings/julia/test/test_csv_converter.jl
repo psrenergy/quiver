@@ -10,7 +10,7 @@ function make_binary_file_path()
 end
 
 function cleanup_binary_file(path)
-    for ext in [".qvr", ".toml", ".csv"]
+    for ext in [".parquet", ".toml", ".csv"]
         f = path * ext
         isfile(f) && rm(f)
     end
@@ -277,7 +277,7 @@ end
     # csv_to_bin -- Happy paths
     # ==========================================================================
 
-    @testset "csv_to_bin creates qvr file" begin
+    @testset "csv_to_bin creates parquet file" begin
         path = make_binary_file_path()
         try
             md = make_simple_metadata()
@@ -288,7 +288,7 @@ end
             csv *= "3,1,9.0,10.0\n3,2,11.0,12.0\n"
             write_csv(path, csv)
             Quiver.Binary.csv_to_bin(path)
-            @test isfile(path * ".qvr")
+            @test isfile(path * ".parquet")
         finally
             cleanup_binary_file(path)
         end
@@ -328,7 +328,7 @@ end
             Quiver.Binary.close!(file)
 
             Quiver.Binary.bin_to_csv(path; aggregate_time_dimensions = true)
-            rm(path * ".qvr")
+            rm(path * ".parquet")
             Quiver.Binary.csv_to_bin(path)
 
             file = Quiver.Binary.open_file(path; mode = 'r')
@@ -349,7 +349,7 @@ end
             Quiver.Binary.close!(file)
 
             Quiver.Binary.bin_to_csv(path; aggregate_time_dimensions = true)
-            rm(path * ".qvr")
+            rm(path * ".parquet")
             Quiver.Binary.csv_to_bin(path)
 
             file = Quiver.Binary.open_file(path; mode = 'r')
@@ -371,7 +371,7 @@ end
             Quiver.Binary.close!(file)
 
             Quiver.Binary.bin_to_csv(path; aggregate_time_dimensions = false)
-            rm(path * ".qvr")
+            rm(path * ".parquet")
             Quiver.Binary.csv_to_bin(path)
 
             file = Quiver.Binary.open_file(path; mode = 'r')
@@ -513,7 +513,7 @@ end
             Quiver.Binary.close!(file)
 
             Quiver.Binary.bin_to_csv(path; aggregate_time_dimensions = true)
-            rm(path * ".qvr")
+            rm(path * ".parquet")
             Quiver.Binary.csv_to_bin(path)
 
             file = Quiver.Binary.open_file(path; mode = 'r')
@@ -540,7 +540,7 @@ end
             Quiver.Binary.bin_to_csv(path; aggregate_time_dimensions = true)
             csv1 = read_csv(path)
 
-            rm(path * ".qvr")
+            rm(path * ".parquet")
             Quiver.Binary.csv_to_bin(path)
             rm(path * ".csv")
             Quiver.Binary.bin_to_csv(path; aggregate_time_dimensions = true)
@@ -570,7 +570,7 @@ end
             has_time_component = any(occursin("T", l) for l in lines[2:end])
             @test has_time_component
 
-            rm(path * ".qvr")
+            rm(path * ".parquet")
             Quiver.Binary.csv_to_bin(path)
 
             file = Quiver.Binary.open_file(path; mode = 'r')
@@ -593,7 +593,7 @@ end
             Quiver.Binary.bin_to_csv(path; aggregate_time_dimensions = true)
             csv1 = read_csv(path)
 
-            rm(path * ".qvr")
+            rm(path * ".parquet")
             Quiver.Binary.csv_to_bin(path)
             rm(path * ".csv")
             Quiver.Binary.bin_to_csv(path; aggregate_time_dimensions = true)
@@ -618,7 +618,7 @@ end
             @test length(lines) >= 2
             @test occursin("null", lines[2])
 
-            rm(path * ".qvr")
+            rm(path * ".parquet")
             Quiver.Binary.csv_to_bin(path)
 
             file = Quiver.Binary.open_file(path; mode = 'r')
@@ -643,7 +643,7 @@ end
             Quiver.Binary.close!(file)
 
             Quiver.Binary.bin_to_csv(path; aggregate_time_dimensions = true)
-            rm(path * ".qvr")
+            rm(path * ".parquet")
             Quiver.Binary.csv_to_bin(path)
 
             file = Quiver.Binary.open_file(path; mode = 'r')
@@ -652,7 +652,7 @@ end
             Quiver.Binary.close!(file)
 
             # Reset
-            rm(path * ".qvr")
+            rm(path * ".parquet")
             rm(path * ".csv")
 
             # Non-aggregated round-trip
@@ -662,7 +662,7 @@ end
             Quiver.Binary.close!(file)
 
             Quiver.Binary.bin_to_csv(path; aggregate_time_dimensions = false)
-            rm(path * ".qvr")
+            rm(path * ".parquet")
             Quiver.Binary.csv_to_bin(path)
 
             file = Quiver.Binary.open_file(path; mode = 'r')
@@ -698,7 +698,7 @@ end
             Quiver.Binary.close!(file)
 
             Quiver.Binary.bin_to_csv(path; aggregate_time_dimensions = true)
-            rm(path * ".qvr")
+            rm(path * ".parquet")
             Quiver.Binary.csv_to_bin(path)
 
             file = Quiver.Binary.open_file(path; mode = 'r')
@@ -723,9 +723,9 @@ end
             Quiver.Binary.close!(file)
 
             Quiver.Binary.bin_to_csv(path; aggregate_time_dimensions = false)
-            rm(path * ".qvr")
+            rm(path * ".parquet")
             Quiver.Binary.csv_to_bin(path)
-            @test isfile(path * ".qvr")
+            @test isfile(path * ".parquet")
         finally
             cleanup_binary_file(path)
         end
@@ -782,7 +782,7 @@ end
             csv *= "3,1,9.0,10.0\n3,2,11.0,12.0\n"
             write_csv(path, csv)
             Quiver.Binary.csv_to_bin(path)
-            @test isfile(path * ".qvr")
+            @test isfile(path * ".parquet")
         finally
             cleanup_binary_file(path)
         end

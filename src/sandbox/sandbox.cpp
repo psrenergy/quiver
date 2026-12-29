@@ -101,7 +101,7 @@ bool TimeLimit::exceeded() {
 
 // ponytail: a soft limit, checked every kTimeLimitCheckEvery Lua instructions and SQLite VM steps. A long
 // read query is interrupted, but work outside both runs to completion before the limit is seen: an
-// expression save over a large .qvr, an XLSX load, a typed write, export_csv's file write, a Lua string
+// expression save over a large binary file, an XLSX load, a typed write, export_csv's file write, a Lua string
 // pattern call (string.find/match/gsub) backtracking over a long input. Lua runs __gc finalizers, and the
 // __close of a coroutine the limit killed, with hooks off, so a loop inside one is not stopped. A
 // coroutine created by an earlier run() without a limit carries no hook; memory stays uncapped. A hard
@@ -148,9 +148,15 @@ std::string RunHandles::resolve_write_path(
     }
 
     // A suffix changes only the last component, so it matters only when that is the database's sibling.
-    for (const auto& database : database_entries) {
-        for (const auto suffix : written) {
-            if (utils::writes_database_file(resolved + std::string(suffix), database)) {
+    // `resolved` was made canonical before the suffix was appended, so the file a suffix names is resolved
+    // again: it can be another name of an existing file (a Windows 8.3 short name, a symlink).
+    for (const auto suffix : written) {
+        const std::filesystem::path named(resolved + std::string(suffix));
+        std::error_code ignored;
+        const auto real = std::filesystem::weakly_canonical(named, ignored);
+        for (const auto& database : database_entries) {
+            if (utils::writes_database_file(named, database) ||
+                (!real.empty() && utils::writes_database_file(real, database))) {
                 throw std::runtime_error(
                     "Cannot " + operation + ": path '" + path + "' is the database file or one of its journals"
                 );

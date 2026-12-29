@@ -313,6 +313,9 @@ void bin_to_csv(const std::string& file_path, bool aggregate_time_dimensions) {
     CSVConverter csv_writer(metadata, std::move(csv_io), aggregate_time_dimensions);
     csv_writer.write_header();
 
+    // The CSV's companion: the metadata a CSV cannot carry, which csv_to_bin reads back
+    std::ofstream(file_path + std::string(TOML_EXTENSION)) << metadata.to_toml();
+
     // Iterate files and write to CSV
     const auto& dimensions = metadata.dimensions;
     std::vector<int64_t> current_dimensions = first_dimensions(metadata);

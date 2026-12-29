@@ -10,7 +10,7 @@ function make_binary_file_path()
 end
 
 function cleanup_binary_file(path)
-    for ext in [".qvr", ".toml", ".csv"]
+    for ext in [".parquet", ".toml", ".csv"]
         f = path * ext
         # Best-effort: a still-open writer makes `rm` throw on Windows, and this runs from
         # `finally` -- that IOError would replace the assertion failure that got us here.
@@ -55,8 +55,8 @@ end
             file = Quiver.Binary.open_file(path; mode = 'w', metadata = md)
             Quiver.Binary.close!(file)
 
-            @test isfile(path * ".qvr")
-            @test isfile(path * ".toml")
+            @test isfile(path * ".parquet")
+            @test !isfile(path * ".toml")
         finally
             cleanup_binary_file(path)
         end
@@ -129,13 +129,30 @@ end
 
     @testset "Scoped open rejects a non-callable first argument" begin
         # Untyped `fn` would capture an arity slip and open the file anyway.
-        @test_throws MethodError Quiver.Binary.open_file("a.qvr", "b.qvr"; mode = 'w')
+        @test_throws MethodError Quiver.Binary.open_file("a.parquet", "b.parquet"; mode = 'w')
     end
 
     @testset "Read mode on missing file" begin
         path = make_binary_file_path()
         cleanup_binary_file(path)
-        @test_throws Quiver.DatabaseException Quiver.Binary.open_file(path; mode = 'r')
+        err = @test_throws Quiver.DatabaseException Quiver.Binary.open_file(path; mode = 'r')
+        @test err.value.msg == "File not found: $path.parquet"
+    end
+
+    @testset "Read mode on a file Quiver did not write" begin
+        path = make_binary_file_path()
+        try
+            write(path * ".parquet", "sixteen bytes!!!")
+            err = @test_throws Quiver.DatabaseException Quiver.Binary.open_file(path; mode = 'r')
+            # The rest of the message is what Arrow's Parquet reader says about the file
+            @test startswith(
+                err.value.msg,
+                "Cannot open_file: '$path.parquet' is not a Quiver binary file: it is not a valid Parquet file: ",
+            )
+            @test occursin("Parquet magic bytes not found", err.value.msg)
+        finally
+            cleanup_binary_file(path)
+        end
     end
 
     @testset "Write mode without metadata" begin

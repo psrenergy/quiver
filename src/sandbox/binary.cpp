@@ -1,3 +1,4 @@
+#include "binary/binary_utils.h"
 #include "quiver/binary/binary_file.h"
 #include "quiver/binary/binary_metadata.h"
 #include "quiver/binary/csv_converter.h"
@@ -69,7 +70,7 @@ BinaryMetadata build_metadata_from_lua(const sol::object& t) {
              "frequencies"}
         );
     Element el;
-    el.set("version", metadata_string(version, "version", "1"));
+    el.set("version", metadata_string(version, "version", "2"));
     el.set("initial_datetime", metadata_string(initial_datetime, "initial_datetime", ""));
     el.set("unit", metadata_string(unit, "unit", ""));
     el.set("labels", metadata_array<std::string>(labels, "labels"));
@@ -115,7 +116,7 @@ sol::usertype<BinaryFile> bind_binary(
                 throw std::runtime_error("Cannot open_file: mode must be \"r\" or \"w\"");
             }
             const auto resolved = mode[0] == 'w'
-                                      ? handles.resolve_write_path(self, "open_file", path, {".qvr", ".toml"})
+                                      ? handles.resolve_write_path(self, "open_file", path, {PARQUET_EXTENSION})
                                       : resolve_sandbox_path(self, "open_file", path);
             // After containment, so the order stays mode, then path, then metadata.
             const auto md = optional_from_lua<BinaryMetadata>(metadata, "open_file", "metadata", "a BinaryMetadata");
@@ -126,12 +127,12 @@ sol::usertype<BinaryFile> bind_binary(
     );
     bind.set_function("bin_to_csv", [&handles](Database& self, const std::string& path, const sol::object& aggregate) {
         // Containment first, as in every file operation, then the flag.
-        const auto resolved = handles.resolve_write_path(self, "bin_to_csv", path, {".csv"});
+        const auto resolved = handles.resolve_write_path(self, "bin_to_csv", path, {CSV_EXTENSION, TOML_EXTENSION});
         const bool by_agent = optional_from_lua<bool>(aggregate, "bin_to_csv", "aggregate", "a boolean").value_or(true);
         bin_to_csv(resolved, by_agent);
     });
     bind.set_function("csv_to_bin", [&handles](Database& self, const std::string& path) {
-        csv_to_bin(handles.resolve_write_path(self, "csv_to_bin", path, {".qvr", ".toml"}));
+        csv_to_bin(handles.resolve_write_path(self, "csv_to_bin", path, {PARQUET_EXTENSION}));
     });
 
     state.new_usertype<BinaryMetadata>(

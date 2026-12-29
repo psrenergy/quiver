@@ -11,13 +11,26 @@
 
 #include <algorithm>
 #include <filesystem>
+#include <limits>
 #include <sstream>
 #include <stdexcept>
 #include <type_traits>
+#include <unordered_set>
 
 namespace {
 
-constexpr std::string_view QUIVER_FILE_VERSION = "1";
+constexpr std::string_view QUIVER_FILE_VERSION = "2";
+
+// A column name as a reader that ignores case matches it (DuckDB renames the later of two such columns):
+// ASCII letters folded, whatever the host locale.
+std::string column_key(std::string name) {
+    for (char& c : name) {
+        if (c >= 'A' && c <= 'Z') {
+            c = static_cast<char>(c - 'A' + 'a');
+        }
+    }
+    return name;
+}
 
 }  // namespace
 
@@ -352,7 +365,7 @@ void BinaryMetadata::validate() const {
         throw std::runtime_error("Number of labels must be positive, got 0");
     }
 
-    // Dimension sizes must be positive
+    // Dimension sizes must be positive, and fit the INT32 column a dimension is stored in
     for (size_t i = 0; i < dimensions.size(); ++i) {
         if (dimensions[i].size <= 0) {
             throw std::runtime_error(
@@ -360,23 +373,63 @@ void BinaryMetadata::validate() const {
                 std::to_string(dimensions[i].size)
             );
         }
+        if (dimensions[i].size > std::numeric_limits<int32_t>::max()) {
+            throw std::runtime_error(
+                "Cannot validate: dimension '" + dimensions[i].name + "' has size " +
+                std::to_string(dimensions[i].size) + ", the maximum is " +
+                std::to_string(std::numeric_limits<int32_t>::max())
+            );
+        }
+    }
+
+    // Every value of the grid has a byte offset in the file, which is an int64
+    auto grid_bytes = static_cast<int64_t>(labels.size() * sizeof(double));
+    for (const auto& dim : dimensions) {
+        if (grid_bytes > std::numeric_limits<int64_t>::max() / dim.size) {
+            throw std::runtime_error(
+                "Cannot validate: the grid of the dimension sizes and " + std::to_string(labels.size()) +
+                " labels exceeds the largest file size, " + std::to_string(std::numeric_limits<int64_t>::max()) +
+                " bytes"
+            );
+        }
+        grid_bytes *= dim.size;
+    }
+
+    // A dimension is a column of the file, next to the label and value columns
+    std::vector<std::string> columns;
+    for (size_t i = 0; i < dimensions.size(); ++i) {
+        const auto& name = dimensions[i].name;
+        if (name.empty()) {
+            throw std::runtime_error("Cannot validate: dimension at index " + std::to_string(i) + " has an empty name");
+        }
+        columns.push_back(column_key(name));
+        if (columns.back() == LABEL_COLUMN || columns.back() == VALUE_COLUMN) {
+            throw std::runtime_error(
+                "Cannot validate: dimension name '" + name + "' is reserved for the file's column of that name"
+            );
+        }
     }
 
     // Dimension name uniqueness
     for (size_t i = 0; i < dimensions.size(); ++i) {
         for (size_t j = i + 1; j < dimensions.size(); ++j) {
-            if (dimensions[i].name == dimensions[j].name) {
-                throw std::runtime_error("Dimension names must be unique, duplicate: '" + dimensions[i].name + "'");
+            if (columns[i] != columns[j]) {
+                continue;
             }
+            const auto& first = dimensions[i].name;
+            const auto& second = dimensions[j].name;
+            throw std::runtime_error(
+                "Dimension names must be unique, duplicate: '" + first + "'" +
+                (first == second ? "" : " ('" + second + "' differs only in case)")
+            );
         }
     }
 
     // Label uniqueness
-    for (size_t i = 0; i < labels.size(); ++i) {
-        for (size_t j = i + 1; j < labels.size(); ++j) {
-            if (labels[i] == labels[j]) {
-                throw std::runtime_error("Label names must be unique, duplicate: '" + labels[i] + "'");
-            }
+    std::unordered_set<std::string_view> seen_labels;
+    for (const auto& label : labels) {
+        if (!seen_labels.insert(label).second) {
+            throw std::runtime_error("Label names must be unique, duplicate: '" + label + "'");
         }
     }
 

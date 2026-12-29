@@ -49,8 +49,8 @@ std::string resolve_sandbox_path(const Database& db, const std::string& operatio
     }
 
     // Strict containment: candidate == root is rejected too — the binary subsystem appends
-    // ".qvr"/".toml" by string concatenation, so the root itself would yield "<root>.qvr"
-    // outside the sandbox.
+    // ".parquet"/".csv"/".toml" by string concatenation, so the root itself would yield
+    // "<root>.parquet" outside the sandbox.
     const auto rel = candidate.lexically_relative(root);
     if (rel.empty() || rel == "." || rel.begin()->string() == "..") {
         throw std::runtime_error(

@@ -13,7 +13,7 @@ int main() {
         // Build metadata: 2 dimensions (block x stage), 3 labels
         auto metadata = quiver::BinaryMetadata::from_element(
             quiver::Element()
-                .set("version", "1")
+                .set("version", "2")
                 .set("initial_datetime", "2025-01-01T00:00:00")
                 .set("unit", "MW")
                 .set("dimensions", {"stage", "block"})
@@ -37,7 +37,7 @@ int main() {
             }
         }
 
-        std::cout << "Wrote " << file_path << ".qvr" << std::endl;
+        std::cout << "Wrote " << file_path << ".parquet" << std::endl;
 
         // Read it back
         auto reader = quiver::BinaryFile::open_file(file_path, 'r');

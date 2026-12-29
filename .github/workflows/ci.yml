@@ -35,6 +35,13 @@ jobs:
         working-directory: build
         run: ctest -C ${{ matrix.build_type }} --output-on-failure
 
+      # Quiver's reader never decodes the columns other tools read, so the C++ suites cannot see them break.
+      - name: Check Parquet files with pyarrow and DuckDB
+        if: matrix.os == 'ubuntu-24.04'
+        run: |
+          pip install --quiet pyarrow duckdb
+          python3 tests/fixtures/check_parquet.py
+
       - name: Upload artifacts
         uses: actions/upload-artifact@v7
         with:

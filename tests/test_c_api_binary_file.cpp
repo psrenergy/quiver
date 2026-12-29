@@ -1,3 +1,5 @@
+#include "test_utils.h"
+
 #include <gtest/gtest.h>
 #include <quiver/c/binary/binary_file.h>
 #include <quiver/c/binary/binary_metadata.h>
@@ -22,7 +24,7 @@ protected:
     }
 
     void TearDown() override {
-        for (auto ext : {".qvr", ".toml", ".csv"}) {
+        for (auto ext : {".parquet", ".toml", ".csv"}) {
             auto full = path + ext;
             if (fs::exists(full)) {
                 fs::remove(full);
@@ -35,7 +37,7 @@ protected:
     quiver_binary_metadata_t* make_simple_metadata() {
         quiver_element_t* el = nullptr;
         quiver_element_create(&el);
-        quiver_element_set_string(el, "version", "1");
+        quiver_element_set_string(el, "version", "2");
         quiver_element_set_string(el, "initial_datetime", "2025-01-01T00:00:00");
         quiver_element_set_string(el, "unit", "MW");
 
@@ -56,7 +58,7 @@ protected:
     quiver_binary_metadata_t* make_monthly_hourly_metadata() {
         quiver_element_t* el = nullptr;
         quiver_element_create(&el);
-        quiver_element_set_string(el, "version", "1");
+        quiver_element_set_string(el, "version", "2");
         quiver_element_set_string(el, "initial_datetime", "2025-03-15T06:00:00");
         quiver_element_set_string(el, "unit", "MW");
 
@@ -89,8 +91,8 @@ TEST_F(BinaryCApiFixture, OpenWriteAndClose) {
     ASSERT_EQ(quiver_binary_file_open_file(path.c_str(), 'w', md, &binary_file), QUIVER_OK);
     ASSERT_NE(binary_file, nullptr);
 
-    EXPECT_TRUE(fs::exists(path + ".qvr"));
-    EXPECT_TRUE(fs::exists(path + ".toml"));
+    EXPECT_TRUE(fs::exists(path + ".parquet"));
+    EXPECT_FALSE(fs::exists(path + ".toml"));  // the metadata is in the file's footer, not beside it
 
     EXPECT_EQ(quiver_binary_file_close(binary_file), QUIVER_OK);
     quiver_binary_metadata_free(md);
@@ -340,8 +342,24 @@ TEST_F(BinaryCApiFixture, WriteNullData) {
 TEST_F(BinaryCApiFixture, OpenReadNonExistentErrorMessage) {
     quiver_binary_file_t* binary_file = nullptr;
     EXPECT_EQ(quiver_binary_file_open_file("nonexistent_path", 'r', nullptr, &binary_file), QUIVER_ERROR);
-    std::string err = quiver_get_last_error();
-    EXPECT_FALSE(err.empty());
+    EXPECT_STREQ(quiver_get_last_error(), "File not found: nonexistent_path.parquet");
+}
+
+// A Quiver file pyarrow read and saved again (tests/fixtures/generate_parquet.py): the core's reason reaches
+// the error channel whole.
+TEST_F(BinaryCApiFixture, OpenReadForeignParquetErrorMessage) {
+    fs::copy_file(
+        SCHEMA_PATH("fixtures/parquet_resaved.parquet"),
+        path + ".parquet",
+        fs::copy_options::overwrite_existing
+    );
+    quiver_binary_file_t* binary_file = nullptr;
+    EXPECT_EQ(quiver_binary_file_open_file(path.c_str(), 'r', nullptr, &binary_file), QUIVER_ERROR);
+    EXPECT_EQ(
+        std::string(quiver_get_last_error()),
+        "Cannot open_file: '" + path +
+            ".parquet' is not a Quiver binary file: the value chunk of row group 1 is not PLAIN and uncompressed"
+    );
 }
 
 // ============================================================================

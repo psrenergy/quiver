@@ -16,7 +16,7 @@ generator/        # Clang.jl-based generator: generator.bat runs generator.jl (o
 format/           # JuliaFormatter runner (called by scripts/format.bat)
 revise/           # Revise.jl hot-reload helper for development
 test/             # Test suite (runtests.jl + test_*.jl per area)
-example2.jl       # Binary/expression subsystem demo (.qvr arithmetic)
+example2.jl       # Binary/expression subsystem demo (.parquet arithmetic)
 Project.toml      # Deps: Artifacts, CEnum, Dates, Libdl; julia 1.11 compat
 ```
 

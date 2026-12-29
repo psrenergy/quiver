@@ -99,7 +99,26 @@ C++ core and C API suites live here; binding suites live in each binding's `test
   `weakly_canonical(sandbox_path)`, which is what the gate prints (macOS `/private/var`, Windows 8.3
   names), and the symlink case skips where a directory symlink cannot be created.
 - Binary subsystem: `test_binary_file.cpp`, `test_binary_metadata.cpp`,
-  `test_binary_time_properties.cpp`, `test_csv_converter.cpp`, `test_iteration.cpp`
+  `test_binary_time_properties.cpp`, `test_csv_converter.cpp`, `test_iteration.cpp`. A binary
+  file is one `path.parquet` (`src/AGENTS.md`, "On-Disk Format"); tests pass extensionless paths
+  and only `bin_to_csv`/`csv_to_bin` tests touch a `.toml`. `test_binary_file.cpp` covers the
+  open-for-read validation: it corrupts a file Quiver wrote (`expect_not_a_quiver_file`), or hands
+  Arrow a file that is not Parquet (`expect_not_a_parquet_file`, which asserts a fragment of
+  Arrow's own message after `it is not a valid Parquet file: ` — `magic bytes not found`,
+  `smaller than the size reported by footer`, `file size is 0 bytes`, `Couldn't deserialize
+  thrift`, `Exceeded depth limit`, `Invalid data`, `Exceeded size limit`; that is Arrow 27.0.0's
+  wording and must be re-checked when `quiver_add_arrow()` bumps the version), and
+  `ForeignParquetFileIsRejected` opens six files pyarrow wrote, `tests/fixtures/parquet_*.parquet`,
+  committed and rebuilt with `uv run --with pyarrow python tests/fixtures/generate_parquet.py`
+  (no Python at test runtime). `parquet_resaved.parquet` also pins the message one layer up, in
+  `test_c_api_binary_file.cpp` and `test_sandbox_binary.cpp`; the Julia test writes its own
+  non-Parquet bytes, because the Quiver.jl mirror vendors only `tests/schemas`. Quiver's reader never decodes the dimension or label columns, a
+  compressed block or a page header, so these suites pass whatever those bytes are:
+  `tests/fixtures/check_parquet.py` has `quiver_cli` write files and pyarrow and DuckDB read every
+  column, the row groups, the statistics and the footer key back. It is not a ctest test and not
+  in `test-all.bat`: `ci.yml`'s `build` job runs it after `ctest` on its two `ubuntu-24.04` legs
+  (`.github/AGENTS.md`). Locally, after touching `src/binary/parquet_layout.cpp`:
+  `uv run --with pyarrow --with duckdb python tests/fixtures/check_parquet.py`.
 - Expression subsystem: `test_expression.cpp`
 - `test_issues.cpp` - issue-numbered regression tests
 - `test_migrations.cpp` covers migration discovery (which subdirectories count), the migration

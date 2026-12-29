@@ -23,7 +23,8 @@ scripts/                  # build-all/test-all/clean-all.bat, format.bat, tidy.b
                           # assert_version.py (check + bump), validate_wheel*.py + test-wheel-install.bat,
                           # ci/{dispatch_workflow.sh, native_s3.sh}, julia/generate_artifacts.jl
 cmake/                    # CompilerOptions.cmake, Dependencies.cmake, Platform.cmake
-docs/                     # User-facing docs: introduction, rules, attributes, migrations, time_series
+docs/                     # User-facing docs: introduction, rules, attributes, migrations, time_series,
+                          # binary_files
 assets/                   # logo.svg
 ```
 
@@ -110,6 +111,70 @@ Settled questions — don't relitigate without the user; each was decided delibe
   file-taking variants of every `quiver_expression_*`. An open decision: in Lua, `==` and `<`
   between two files, and `==` between two expressions, are always true (sol2's automatic
   `__eq`/`__lt` over the expression-returning C++ operators); this design leaves that unchanged.
+- **A binary file is one Parquet file, written through Apache Arrow's parquet module and patched
+  in place by Quiver.** `path` +
+  `.parquet` replaced the `.qvr` + `.toml` pair, so DuckDB, pyarrow, polars, pandas, Spark,
+  DataFusion and Parquet2.jl read a file directly and nothing has to travel beside it. The layout
+  is long: one row per (cell, label), label innermost, with a `required int32` column per dimension
+  (1-based, the `dims` values), `label` (string) and `value` (`required double`). The dimension and
+  label columns are dictionary-encoded, Zstandard-compressed and written once; each row group's
+  `value` chunk is one PLAIN, uncompressed data page with no statistics, so its payload is
+  byte-identical to the old `.qvr` records and `write()` overwrites them in place. The metadata
+  TOML lives in the footer under the key-value key `quiver` (file version `"2"`; `validate()`
+  rejects `"1"`). Public paths stay extensionless and no C API, Julia or Lua signature changed.
+  Consequences: the dimension names `label` and `value` are reserved and names must be unique
+  ignoring ASCII case (they are column names now, and DuckDB matches columns case-insensitively);
+  open-for-read checks the footer and refuses anything `write_skeleton` would not have produced
+  (`Cannot open_file: '<path>.parquet' is not a Quiver binary file: <reason>`), which includes a
+  Quiver file another tool re-saved; the `.toml` survives only beside the CSV text form
+  (`bin_to_csv` writes `.csv` + `.toml`, `csv_to_bin` reads them); old `.qvr` files are not
+  readable and there is no converter — regenerate them (the one bridge: a `.csv` + `.toml` pair
+  `bin_to_csv` wrote before the upgrade goes through `csv_to_bin` once its `version` is `"2"`). Rejected, with what was measured: `.npy` (not self-describing, and not popular enough for the maintainer);
+  HDF5 / NetCDF / libduckdb (dependency weight); a hand-written Parquet writer and footer reader
+  (Thrift compact codec, Snappy compressor; it shipped first, and the maintainer rejected owning
+  format code in favour of the library); Arrow
+  IPC (stock DuckDB cannot read it, and the long layout is 1.75x the raw payload); a wide layout
+  with one column per label (a record scatters over `n_labels` buffers: 3-6x slower through mmap,
+  500-1500x through streams); statistics on `value` (after an in-place patch DuckDB and pyarrow
+  silently return wrong filter results); a nullable `value` (definition levels shift the offsets,
+  so NaN is still the null — `nullif(value, 'nan'::double)` in SQL); delta-encoded dimensions or an
+  integer label index (Parquet2.jl cannot read `DELTA_BINARY_PACKED`, the names disappear from
+  DuckDB, and it saves nothing below ~500 labels); a sidecar next to the `.parquet` (two sources of
+  truth). Known costs: the Arrow build (Build System); creating a file encodes every row of the
+  dimension and label columns, about 100 MB/s of payload in Release on the development machine
+  (5 MB/s in a Debug build, where Arrow is unoptimized too), where the hand-written writer went
+  as fast as the disk took the bytes, up to 1 GB/s; Arrow decodes a whole footer before Quiver can
+  refuse it, into about 230x its size, so `read_footer` caps Arrow's Thrift list size by the file
+  size (a crafted 21 MB file went from 4.8 GB to 34 MB before refusal; the worst case found is
+  143 MB for a 199 KB file in a Debug build) and a file has at most 253 dimensions
+  (`Cannot open_file: <n> dimensions exceed the 253 a binary file can have`); the label column
+  costs under 1% of the values up to about 100,000 labels when the count is a multiple of 8, more
+  when it is not, and is not fixed above about 1,000,000 labels. Its indices are one cycle
+  (0 to `n_labels` - 1) per cell, and Zstandard (level 3, a 2^27 window, long-distance matching)
+  removes every repeat it can reach, where Snappy, used first, looked back 64 KB and left a file of
+  more than about 30,000 labels 24% to 39% larger than its values (2,625 MiB for 2,060 MiB of values
+  at 2,700 cells x 100,000 labels; 2,075 MiB now). Measured, label chunk against values: 0.2% at
+  30,000 labels, 0.6% at 100,000, 4.2% at 1,000,000, 9.1% at 2,000,000. Two things are left. The
+  first cycle of each row group has nothing to repeat, and a row group above 32,768 labels holds
+  only `2^23 / n_labels` cells (8 at 1,000,000, 4 at 2,000,000). And Parquet bit-packs the indices,
+  so the cycle repeats byte for byte only every `8 / gcd(8, n_labels x bits)` cells: every cell for
+  a multiple of 8, every 2, 4 or 8 otherwise, 8 for an odd count. So any label count that is not a
+  multiple of 8 costs more: 0.4% at 100,008, 1.0% at 100,004, 1.3% at 100,002, 3.0% at 100,001;
+  1.1% at 30,001, 9.4% at 300,001, 7.4% at 999,999; and above 2^20 labels, where a group has fewer
+  than 8 cells, 5.5% at 1,100,008, 9.7% at 1,100,004, 17.5% at 1,100,002 and 29% at 1,100,001
+  (42% with Snappy) and at 1,500,001 (45%). No codec fixes that, and the layouts that would (delta
+  indices, a plain label column whose page is `rows x name length`) are rejected or unbounded in
+  memory; the lever left is more cells in a row group of a many-label file, which raises the
+  per-group memory bound — open, for the maintainer; creating a many-label file peaks at
+  1.3x to 2.4x the old writer's memory (148 against 63 MB at 40,000 labels), bounded by the row
+  group and not by the file; the published binaries embed Arrow, Thrift and simdjson (Apache-2.0),
+  Zstandard, xsimd and uriparser (BSD-3), zlib and Boost, and ship no third-party licence or NOTICE
+  text yet — open, for the maintainer; no Quiver test decodes
+  what is written for the
+  columns its own reader skips (`tests/fixtures/check_parquet.py` is the pyarrow and DuckDB
+  cross-check, run by `ci.yml`'s `build` job on its `ubuntu-24.04` legs and in no local suite); a file with one giant innermost dimension and four or fewer labels is +25% to +100%
+  larger than its raw payload; NaN is still the null. Layout, row groups and validation:
+  `src/AGENTS.md` ("On-Disk Format").
 - **Lua file operations are db-scoped and sandboxed to the database directory.** Every file-touching
   Lua operation (`db:open_file`, `db:bin_to_csv`, `db:csv_to_bin`, `db:export_csv`, `db:import_csv`,
   `db:validate_migrations`, `db:read_csv`, `db:read_csv_stream`, `db:write_csv`,
@@ -122,7 +187,7 @@ Settled questions — don't relitigate without the user; each was decided delibe
   refuses two more things. One is the database file and its `-journal`/`-wal`/`-shm` (each writer
   opens with truncate, so `db:write_csv("study.db")` zeroed the live database under a host
   transaction a rollback could not undo; the file is located by SQLite's own absolute name, names
-  compare case-folded and spelled as Win32 opens them (cut at `:`, trailing dots/spaces dropped), a binary writer checks the files it creates, `path` + `.qvr`/`.toml`/`.csv`,
+  compare case-folded and spelled as Win32 opens them (cut at `:`, trailing dots/spaces dropped), a binary writer checks the files it creates (`path` + `.parquet` for `open_file`/`csv_to_bin`/`save`, `path` + `.csv` and `.toml` for `bin_to_csv`),
   and a directory named like the journal is refused too, since SQLite could then never open it). The other is any write at all when the host
   opened the database read-only: the flag is read through `friend class Sandbox` in `database.h`,
   deliberately not a public accessor that every layer would have to bind. Reads stay available.
@@ -618,6 +683,60 @@ JS has no generator — update the hand-written symbol table in `bindings/js/src
   pugixml 1.15, nowide 11.3.1 on Windows); its CMake policy-floor override is scoped to the
   dependency for CMake 4. Documentation/examples/tests/benchmarks/LTO are disabled.
   nlohmann/json v3.12.0 is header-only and build-only; its tests and installation are disabled.
+- **Apache Arrow C++ 27.0.0 (parquet module) is the one dependency not added by FetchContent.**
+  `quiver_add_arrow()` in `cmake/Dependencies.cmake` builds it with `ExternalProject` into
+  `build/arrow/` (source `src/arrow_ep`, build `b/`, Arrow's own fetched dependencies `d/`,
+  install `<Config>/`) and exposes it as the INTERFACE target `quiver_parquet`, linked PRIVATE and
+  static into `quiver`: three imported archives (`parquet`, `arrow`, `arrow_bundled_dependencies`),
+  the `ARROW_STATIC`/`PARQUET_STATIC` definitions, and the system libraries Arrow needs. As a
+  subdirectory Arrow would share this project's namespaces (its Boost is declared
+  `OVERRIDE_FIND_PACKAGE`, it adds ~100 global targets and its own `install()` rules, and it sets
+  the build type and flags at directory scope), so it runs as a separate CMake process and the
+  toolchain is forwarded by hand: compiler (not under Visual Studio), compiler launcher, build
+  type, MSVC runtime, and on macOS architecture, sysroot and the 13.3 deployment floor
+  (repeated there because `Platform.cmake` is included later). `CMAKE_<LANG>_FLAGS` are not
+  forwarded, so a coverage build does not instrument Arrow. The build is minimal: static only,
+  `ARROW_PARQUET` + `ARROW_WITH_ZSTD` (the one codec; `ARROW_WITH_SNAPPY=OFF`),
+  `ARROW_DEPENDENCY_SOURCE=BUNDLED` (Arrow downloads and
+  builds Thrift, Boost, zlib, zstd 1.6.0, simdjson, xsimd and uriparser itself — no system package is
+  used), no mimalloc/re2/utf8proc/tests/utilities/encryption, and **`ARROW_SIMD_LEVEL=NONE` with
+  `ARROW_RUNTIME_SIMD_LEVEL=NONE`**, the same pre-AVX2 rule as `CSV_NO_SIMD`. Those two options do
+  not reach the bundled dependencies. zstd needs no override (Snappy, used first, did: it compiled
+  `crc32` in unconditionally under MSVC): it compiles BMI2 in only under `-mbmi2` / `/arch:AVX2`,
+  and otherwise, on GCC and Clang, selects its BMI2 functions by CPUID at run time (read in
+  `portability_macros.h`, not disassembled). Checked by disassembly of `zstd_static.lib` on MSVC:
+  the Debug one holds nothing above SSE2; the Release one holds 33 SSE4.1/AVX-512 instructions
+  (`pmaxud`, `pmovzxdq`, `vpabsq`, `vpmaxuq`, `vpmullq`) at six sites, each behind the
+  auto-vectorizer's own `cmp __isa_available` branch, which is MSVC's run-time dispatch. The rest
+  of `arrow_bundled_dependencies.lib` was checked on MSVC Debug only, before zstd replaced Snappy in
+  it: the only such instructions were in simdjson's `westmere`/`icelake` kernels, which simdjson
+  selects by CPUID at run time. Not run on a pre-SSE4.2 machine. Each configuration
+  installs into its own directory, so a multi-config generator never links Debug against Release.
+  On Linux the target adds `--exclude-libs` for the three archives, because Arrow marks its API
+  `visibility("default")` even when static; macOS has no equivalent yet and exports those symbols.
+  Costs measured on Windows (MSVC, Ninja, Debug, 14 cores): Arrow alone takes 7 minutes, and a
+  clean build went from 4.7 to 7.5 minutes because the two overlap; the build tree grows by 3 GB;
+  and once code uses the library `libquiver.dll` grows (a writer plus a reader: 4.6 to 12.3 MB in
+  Release, 17.9 to 61.2 MB in Debug) and gains a runtime dependency on `MSVCP140_ATOMIC_WAIT.dll`
+  (part of the VC++ 2019 16.8+ redistributable). Boost unpacks files 204 characters below the
+  build directory (test sources that are never compiled; the deepest object file is 114), so on a
+  Windows machine without long paths enabled the build directory's own path would have to stay
+  under about 50 characters. Two consumers choose that directory themselves and exceed it: the
+  Dart hook (about 100 characters) and the cibuildwheel wheel build (about 56). Whether
+  extraction really fails there is not reproduced: the development machine has
+  `LongPathsEnabled=1`. Arrow documents GCC 12 as its floor on Linux, and the published x86_64
+  natives are built with GCC 11 (manylinux2014, `scripts/build_native_linux.sh`): 27.0.0 compiles
+  there, so test a version bump in that image first. Two arguments exist only for the wheel
+  build, where 27.0.0 first failed: `-DHAVE_REALLOCARRAY=OFF` presets the bundled uriparser's
+  function check (glibc 2.28 in manylinux_2_28 links `reallocarray` but declares it only under
+  `_GNU_SOURCE`, and GCC 14 makes the implicit declaration an error; reproduced and fixed in that
+  image), and on Windows `-DPATCH=` names Git's `patch.exe`, because Arrow patches Boost with the
+  first `patch` on PATH and under cibuildwheel that is Strawberry Perl's 2.5.9, which asserts on
+  the LF patch file (Boost's extraction itself succeeded there). Verified on Windows (Ninja Debug, Visual
+  Studio Release, and the Dart hook's Ninja Release build from an empty cache: 25 minutes with
+  other suites running, 456 Dart tests passed on the result) and in the manylinux2014 GCC 11
+  image; macOS, the Xcode generator, the Dart hook off Windows, the wheel build and Linux aarch64
+  have not been built with it, and no CI job has run.
 - **Targets**: `quiver` (core), `quiver_c`, `quiver_cli`, `quiver_tests`, `quiver_c_tests`,
   `quiver_benchmark`, `quiver_sandbox`. Outputs: executables/DLLs → `build/bin/`, libs → `build/lib/`.
   There is no `install()`/`find_package(quiver)` package: a C++ consumer adds Quiver with
@@ -899,9 +1018,12 @@ Element().set("label", "Item 1").set("value", 42).set("tags", {"a", "b"})
 ```
 
 ### Binary & Expression Subsystems (Julia + Lua)
-`.qvr` binary file I/O with `.toml` metadata sidecars (`BinaryFile`, `bin_to_csv`/`csv_to_bin`,
-`BinaryMetadata`) and lazy arithmetic expressions over them (`Expression` DAGs with
-broadcast, aggregation, and label projection, materialized via `save()`). Exposed in Julia
+Binary file I/O (`BinaryFile`, `bin_to_csv`/`csv_to_bin`, `BinaryMetadata`) and lazy arithmetic
+expressions over the files (`Expression` DAGs with broadcast, aggregation, and label projection,
+materialized via `save()`). A binary file is one `path` + `.parquet` (paths are extensionless in
+every layer) that carries its metadata in the footer; a `.toml` exists only beside the `.csv` text
+form (`bin_to_csv` writes the pair, `csv_to_bin` reads it) — see the Parquet design decision and
+`docs/binary_files.md`. Exposed in Julia
 (FFI) and Lua (sol2). `BinaryFile` and `Expression` share the `AbstractExpression` base, so a file
 takes every expression operation and method in C++, Lua and Julia; the C API converts a file with
 `quiver_expression_from_file()`. Full reference: `src/AGENTS.md`.

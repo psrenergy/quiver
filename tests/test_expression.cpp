@@ -39,7 +39,7 @@ protected:
 
     void cleanup() {
         for (const auto& p : {path_a, path_b, path_c, path_out, path_out2}) {
-            for (auto ext : {".qvr", ".toml"}) {
+            for (auto ext : {".parquet", ".toml"}) {
                 auto full = p + ext;
                 if (fs::exists(full)) {
                     fs::remove(full);
@@ -53,7 +53,7 @@ protected:
     static BinaryMetadata make_simple_metadata() {
         return BinaryMetadata::from_element(
             Element()
-                .set("version", "1")
+                .set("version", "2")
                 .set("initial_datetime", "2025-01-01T00:00:00")
                 .set("unit", "MW")
                 .set("dimensions", {"row", "col"})
@@ -66,7 +66,7 @@ protected:
     static BinaryMetadata make_single_label_metadata(const char* label, const char* unit = "MW") {
         return BinaryMetadata::from_element(
             Element()
-                .set("version", "1")
+                .set("version", "2")
                 .set("initial_datetime", "2025-01-01T00:00:00")
                 .set("unit", unit)
                 .set("dimensions", {"row", "col"})
@@ -75,7 +75,7 @@ protected:
         );
     }
 
-    static void write_qvr(
+    static void write_binary(
         const std::string& path,
         const BinaryMetadata& meta,
         std::function<double(const std::vector<int64_t>& dims, size_t label_idx)> fill
@@ -163,7 +163,7 @@ void expect_save_collision(const std::function<void()>& save) {
 
 TEST_F(ExpressionFixture, IdentityFile) {
     auto md = make_simple_metadata();
-    write_qvr(path_a, md, [](const std::vector<int64_t>& dims, size_t k) {
+    write_binary(path_a, md, [](const std::vector<int64_t>& dims, size_t k) {
         return static_cast<double>(dims[0] * 100 + dims[1] * 10 + static_cast<int64_t>(k));
     });
 
@@ -181,7 +181,7 @@ TEST_F(ExpressionFixture, IdentityFile) {
 
 TEST_F(ExpressionFixture, SaveProducesReadableFile) {
     auto md = make_simple_metadata();
-    write_qvr(path_a, md, [](const std::vector<int64_t>&, size_t) { return 1.0; });
+    write_binary(path_a, md, [](const std::vector<int64_t>&, size_t) { return 1.0; });
     auto a = BinaryFile::open_file(path_a, 'r');
     Expression e(a);
     e.save(path_out);
@@ -199,7 +199,7 @@ TEST_F(ExpressionFixture, SaveProducesReadableFile) {
 
 TEST_F(ExpressionFixture, SaveOpenedTwiceProducesSameOutput) {
     auto md = make_simple_metadata();
-    write_qvr(path_a, md, [](const std::vector<int64_t>& dims, size_t k) {
+    write_binary(path_a, md, [](const std::vector<int64_t>& dims, size_t k) {
         return static_cast<double>(dims[0] + dims[1] + static_cast<int64_t>(k));
     });
     auto a = BinaryFile::open_file(path_a, 'r');
@@ -217,36 +217,31 @@ TEST_F(ExpressionFixture, SaveOpenedTwiceProducesSameOutput) {
 
 TEST_F(ExpressionFixture, SelfSaveCollisionThrows) {
     auto md = make_simple_metadata();
-    write_qvr(path_a, md, [](const std::vector<int64_t>& dims, size_t k) {
+    write_binary(path_a, md, [](const std::vector<int64_t>& dims, size_t k) {
         return static_cast<double>(dims[0] * 1000 + dims[1] * 10 + static_cast<int64_t>(k));
     });
 
-    // Snapshot input file size + first 64 bytes BEFORE the throw.
-    auto qvr_path = path_a + ".qvr";
-    auto size_before = fs::file_size(qvr_path);
-    std::ifstream in_before(qvr_path, std::ios::binary);
-    std::vector<char> head_before(64);
-    in_before.read(head_before.data(), 64);
-    in_before.close();
+    // Snapshot the input file's bytes BEFORE the throw. All of them: a re-created file has the same
+    // size and the same leading bytes (the dimension columns), only its values turn to NaN.
+    auto read_bytes = [&] {
+        std::ifstream in(path_a + ".parquet", std::ios::binary);
+        return std::string(std::istreambuf_iterator<char>(in), {});
+    };
+    const auto bytes_before = read_bytes();
+    ASSERT_FALSE(bytes_before.empty());
 
     auto a = BinaryFile::open_file(path_a, 'r');
     Expression e(a);
     EXPECT_THROW(e.save(path_a), std::runtime_error);
 
-    // After the throw: size + first 64 bytes must be unchanged. The collision check
-    // must reject BEFORE BinaryFile::open_file('w', ...) calls fill_file_with_nulls.
-    auto size_after = fs::file_size(qvr_path);
-    std::ifstream in_after(qvr_path, std::ios::binary);
-    std::vector<char> head_after(64);
-    in_after.read(head_after.data(), 64);
-
-    EXPECT_EQ(size_before, size_after);
-    EXPECT_EQ(head_before, head_after);
+    // After the throw the bytes must be unchanged. The collision check must reject BEFORE
+    // BinaryFile::open_file('w', ...) re-creates the file.
+    EXPECT_EQ(bytes_before, read_bytes());
 }
 
 TEST_F(ExpressionFixture, SelfSaveCollisionThrowsWithCanonicalizedPath) {
     auto md = make_simple_metadata();
-    write_qvr(path_a, md, [](const std::vector<int64_t>&, size_t) { return 42.0; });
+    write_binary(path_a, md, [](const std::vector<int64_t>&, size_t) { return 42.0; });
 
     auto a = BinaryFile::open_file(path_a, 'r');
     Expression e(a);
@@ -255,15 +250,15 @@ TEST_F(ExpressionFixture, SelfSaveCollisionThrowsWithCanonicalizedPath) {
     // weakly_canonical normalizes both this and path_a to the same canonical form.
     auto alt = (fs::temp_directory_path() / "." / "quiver_expr_a").string();
     EXPECT_THROW(e.save(alt), std::runtime_error);
-    EXPECT_TRUE(fs::exists(path_a + ".qvr"));  // input still exists, not wiped
+    EXPECT_TRUE(fs::exists(path_a + ".parquet"));  // input still exists, not wiped
 }
 
 TEST_F(ExpressionFixture, AddTwoFiles) {
     auto md = make_simple_metadata();
-    write_qvr(path_a, md, [](const std::vector<int64_t>& dims, size_t k) {
+    write_binary(path_a, md, [](const std::vector<int64_t>& dims, size_t k) {
         return static_cast<double>(dims[0] * 10 + dims[1] + static_cast<int64_t>(k));
     });
-    write_qvr(path_b, md, [](const std::vector<int64_t>& dims, size_t k) {
+    write_binary(path_b, md, [](const std::vector<int64_t>& dims, size_t k) {
         return static_cast<double>(dims[0] * 100 + dims[1] * 5 + static_cast<int64_t>(k) * 2);
     });
     auto a = BinaryFile::open_file(path_a, 'r');
@@ -282,13 +277,13 @@ TEST_F(ExpressionFixture, AddTwoFiles) {
 
 TEST_F(ExpressionFixture, Chained) {
     auto md = make_simple_metadata();
-    write_qvr(path_a, md, [](const std::vector<int64_t>& dims, size_t k) {
+    write_binary(path_a, md, [](const std::vector<int64_t>& dims, size_t k) {
         return static_cast<double>(dims[0] + dims[1] + static_cast<int64_t>(k));
     });
-    write_qvr(path_b, md, [](const std::vector<int64_t>& dims, size_t k) {
+    write_binary(path_b, md, [](const std::vector<int64_t>& dims, size_t k) {
         return static_cast<double>(dims[0] * 2 + dims[1] + static_cast<int64_t>(k));
     });
-    write_qvr(path_c, md, [](const std::vector<int64_t>& dims, size_t k) {
+    write_binary(path_c, md, [](const std::vector<int64_t>& dims, size_t k) {
         return static_cast<double>(dims[0] + dims[1] * 2 + static_cast<int64_t>(k));
     });
     auto a = BinaryFile::open_file(path_a, 'r');
@@ -309,7 +304,7 @@ TEST_F(ExpressionFixture, Chained) {
 
 TEST_F(ExpressionFixture, ScalarBroadcastAddRight) {
     auto md = make_simple_metadata();
-    write_qvr(path_a, md, [](const std::vector<int64_t>& dims, size_t k) {
+    write_binary(path_a, md, [](const std::vector<int64_t>& dims, size_t k) {
         return static_cast<double>(dims[0] * 100 + dims[1] * 10 + static_cast<int64_t>(k));
     });
     auto a = BinaryFile::open_file(path_a, 'r');
@@ -326,7 +321,7 @@ TEST_F(ExpressionFixture, ScalarBroadcastAddRight) {
 
 TEST_F(ExpressionFixture, SamePathTwice) {
     auto md = make_simple_metadata();
-    write_qvr(path_a, md, [](const std::vector<int64_t>& dims, size_t k) {
+    write_binary(path_a, md, [](const std::vector<int64_t>& dims, size_t k) {
         return static_cast<double>(dims[0] * 10 + static_cast<int64_t>(k));
     });
     auto a1 = BinaryFile::open_file(path_a, 'r');
@@ -345,7 +340,7 @@ TEST_F(ExpressionFixture, SamePathTwice) {
 TEST_F(ExpressionFixture, MismatchedShapesThrows) {
     auto md_a = BinaryMetadata::from_element(
         Element()
-            .set("version", "1")
+            .set("version", "2")
             .set("initial_datetime", "2025-01-01T00:00:00")
             .set("unit", "MW")
             .set("dimensions", {"row", "col"})
@@ -354,15 +349,15 @@ TEST_F(ExpressionFixture, MismatchedShapesThrows) {
     );
     auto md_b = BinaryMetadata::from_element(
         Element()
-            .set("version", "1")
+            .set("version", "2")
             .set("initial_datetime", "2025-01-01T00:00:00")
             .set("unit", "MW")
             .set("dimensions", {"row", "col"})
             .set("dimension_sizes", {4, 2})
             .set("labels", {"val1", "val2"})
     );
-    write_qvr(path_a, md_a, [](const std::vector<int64_t>&, size_t) { return 1.0; });
-    write_qvr(path_b, md_b, [](const std::vector<int64_t>&, size_t) { return 1.0; });
+    write_binary(path_a, md_a, [](const std::vector<int64_t>&, size_t) { return 1.0; });
+    write_binary(path_b, md_b, [](const std::vector<int64_t>&, size_t) { return 1.0; });
     auto a = BinaryFile::open_file(path_a, 'r');
     auto b = BinaryFile::open_file(path_b, 'r');
     EXPECT_THROW({ auto e = Expression(a) + Expression(b); }, std::runtime_error);
@@ -371,7 +366,7 @@ TEST_F(ExpressionFixture, MismatchedShapesThrows) {
 TEST_F(ExpressionFixture, UnitMismatchThrows) {
     auto md_a = BinaryMetadata::from_element(
         Element()
-            .set("version", "1")
+            .set("version", "2")
             .set("initial_datetime", "2025-01-01T00:00:00")
             .set("unit", "MW")
             .set("dimensions", {"row", "col"})
@@ -380,15 +375,15 @@ TEST_F(ExpressionFixture, UnitMismatchThrows) {
     );
     auto md_b = BinaryMetadata::from_element(
         Element()
-            .set("version", "1")
+            .set("version", "2")
             .set("initial_datetime", "2025-01-01T00:00:00")
             .set("unit", "GWh")
             .set("dimensions", {"row", "col"})
             .set("dimension_sizes", {3, 2})
             .set("labels", {"val1", "val2"})
     );
-    write_qvr(path_a, md_a, [](const std::vector<int64_t>&, size_t) { return 1.0; });
-    write_qvr(path_b, md_b, [](const std::vector<int64_t>&, size_t) { return 1.0; });
+    write_binary(path_a, md_a, [](const std::vector<int64_t>&, size_t) { return 1.0; });
+    write_binary(path_b, md_b, [](const std::vector<int64_t>&, size_t) { return 1.0; });
     auto a = BinaryFile::open_file(path_a, 'r');
     auto b = BinaryFile::open_file(path_b, 'r');
     EXPECT_THROW({ auto e = Expression(a) + Expression(b); }, std::runtime_error);
@@ -402,7 +397,7 @@ TEST_F(ExpressionFixture, TimePropertiesMismatchThrows) {
     // mixed inner-time-dim frequencies (e.g., weekly inside monthly is unsupported).
     auto md_a = BinaryMetadata::from_element(
         Element()
-            .set("version", "1")
+            .set("version", "2")
             .set("initial_datetime", "2025-01-01T00:00:00")
             .set("unit", "MW")
             .set("dimensions", {"scenario", "block"})
@@ -413,15 +408,15 @@ TEST_F(ExpressionFixture, TimePropertiesMismatchThrows) {
     );
     auto md_b = BinaryMetadata::from_element(
         Element()
-            .set("version", "1")
+            .set("version", "2")
             .set("initial_datetime", "2025-01-01T00:00:00")
             .set("unit", "MW")
             .set("dimensions", {"scenario", "block"})  // no time_dimensions
             .set("dimension_sizes", {3, 12})
             .set("labels", {"v1", "v2"})
     );
-    write_qvr(path_a, md_a, [](const std::vector<int64_t>&, size_t) { return 1.0; });
-    write_qvr(path_b, md_b, [](const std::vector<int64_t>&, size_t) { return 1.0; });
+    write_binary(path_a, md_a, [](const std::vector<int64_t>&, size_t) { return 1.0; });
+    write_binary(path_b, md_b, [](const std::vector<int64_t>&, size_t) { return 1.0; });
     auto a = BinaryFile::open_file(path_a, 'r');
     auto b = BinaryFile::open_file(path_b, 'r');
     EXPECT_THROW({ auto e = Expression(a) + Expression(b); }, std::runtime_error);
@@ -430,7 +425,7 @@ TEST_F(ExpressionFixture, TimePropertiesMismatchThrows) {
 TEST_F(ExpressionFixture, InitialDatetimeMismatchThrows) {
     auto md_a = BinaryMetadata::from_element(
         Element()
-            .set("version", "1")
+            .set("version", "2")
             .set("initial_datetime", "2025-01-01T00:00:00")
             .set("unit", "MW")
             .set("dimensions", {"month", "block"})
@@ -441,7 +436,7 @@ TEST_F(ExpressionFixture, InitialDatetimeMismatchThrows) {
     );
     auto md_b = BinaryMetadata::from_element(
         Element()
-            .set("version", "1")
+            .set("version", "2")
             .set("initial_datetime", "2025-02-01T00:00:00")  // ← differs
             .set("unit", "MW")
             .set("dimensions", {"month", "block"})
@@ -450,8 +445,8 @@ TEST_F(ExpressionFixture, InitialDatetimeMismatchThrows) {
             .set("frequencies", {"monthly", "daily"})
             .set("labels", {"v1", "v2"})
     );
-    write_qvr(path_a, md_a, [](const std::vector<int64_t>&, size_t) { return 1.0; });
-    write_qvr(path_b, md_b, [](const std::vector<int64_t>&, size_t) { return 1.0; });
+    write_binary(path_a, md_a, [](const std::vector<int64_t>&, size_t) { return 1.0; });
+    write_binary(path_b, md_b, [](const std::vector<int64_t>&, size_t) { return 1.0; });
     auto a = BinaryFile::open_file(path_a, 'r');
     auto b = BinaryFile::open_file(path_b, 'r');
     EXPECT_THROW({ auto e = Expression(a) + Expression(b); }, std::runtime_error);
@@ -460,7 +455,7 @@ TEST_F(ExpressionFixture, InitialDatetimeMismatchThrows) {
 TEST_F(ExpressionFixture, LabelMismatchThrows) {
     auto md_a = BinaryMetadata::from_element(
         Element()
-            .set("version", "1")
+            .set("version", "2")
             .set("initial_datetime", "2025-01-01T00:00:00")
             .set("unit", "MW")
             .set("dimensions", {"row", "col"})
@@ -469,15 +464,15 @@ TEST_F(ExpressionFixture, LabelMismatchThrows) {
     );
     auto md_b = BinaryMetadata::from_element(
         Element()
-            .set("version", "1")
+            .set("version", "2")
             .set("initial_datetime", "2025-01-01T00:00:00")
             .set("unit", "MW")
             .set("dimensions", {"row", "col"})
             .set("dimension_sizes", {3, 2})
             .set("labels", {"v1", "v3"})
     );  // ← differs
-    write_qvr(path_a, md_a, [](const std::vector<int64_t>&, size_t) { return 1.0; });
-    write_qvr(path_b, md_b, [](const std::vector<int64_t>&, size_t) { return 1.0; });
+    write_binary(path_a, md_a, [](const std::vector<int64_t>&, size_t) { return 1.0; });
+    write_binary(path_b, md_b, [](const std::vector<int64_t>&, size_t) { return 1.0; });
     auto a = BinaryFile::open_file(path_a, 'r');
     auto b = BinaryFile::open_file(path_b, 'r');
     EXPECT_THROW({ auto e = Expression(a) + Expression(b); }, std::runtime_error);
@@ -488,15 +483,15 @@ TEST_F(ExpressionFixture, LabelSetsOfDifferentSizesThrow) {
     auto md_a = make_simple_metadata();  // {val1, val2}
     auto md_b = BinaryMetadata::from_element(
         Element()
-            .set("version", "1")
+            .set("version", "2")
             .set("initial_datetime", "2025-01-01T00:00:00")
             .set("unit", "MW")
             .set("dimensions", {"row", "col"})
             .set("dimension_sizes", {3, 2})
             .set("labels", {"val1", "val2", "val3"})
     );
-    write_qvr(path_a, md_a, [](const std::vector<int64_t>&, size_t) { return 1.0; });
-    write_qvr(path_b, md_b, [](const std::vector<int64_t>&, size_t) { return 1.0; });
+    write_binary(path_a, md_a, [](const std::vector<int64_t>&, size_t) { return 1.0; });
+    write_binary(path_b, md_b, [](const std::vector<int64_t>&, size_t) { return 1.0; });
     auto a = BinaryFile::open_file(path_a, 'r');
     auto b = BinaryFile::open_file(path_b, 'r');
     EXPECT_THROW(
@@ -517,10 +512,10 @@ TEST_F(ExpressionFixture, SingleLabelOperandsWithDifferentNamesBroadcast) {
     // A single label broadcasts whatever it is called, also against another single label, and the
     // output takes the lhs label. aggregate_agents names its label after the operation, so max - min
     // over one file is this case (LuaExpressionTest.AggregateAgentsMaxMinusMin).
-    write_qvr(path_a, make_single_label_metadata("alpha"), [](const std::vector<int64_t>& dims, size_t /*k*/) {
+    write_binary(path_a, make_single_label_metadata("alpha"), [](const std::vector<int64_t>& dims, size_t /*k*/) {
         return static_cast<double>(dims[0] * 10 + dims[1]);
     });
-    write_qvr(path_b, make_single_label_metadata("beta"), [](const std::vector<int64_t>&, size_t) { return 1.0; });
+    write_binary(path_b, make_single_label_metadata("beta"), [](const std::vector<int64_t>&, size_t) { return 1.0; });
 
     auto a = BinaryFile::open_file(path_a, 'r');
     auto b = BinaryFile::open_file(path_b, 'r');
@@ -539,12 +534,16 @@ TEST_F(ExpressionFixture, SingleLabelOperandsWithDifferentNamesBroadcast) {
 TEST_F(ExpressionFixture, LogicalOnSingleLabelOperandsWithDifferentNames) {
     // Conditions on two different variables usually come from single-label files with different
     // names (and units); && ignores the units and must combine the labels too.
-    write_qvr(path_a, make_single_label_metadata("demand", "MW"), [](const std::vector<int64_t>& dims, size_t /*k*/) {
-        return static_cast<double>(dims[0]);
-    });
-    write_qvr(path_b, make_single_label_metadata("price", "USD"), [](const std::vector<int64_t>& dims, size_t /*k*/) {
-        return static_cast<double>(dims[1]);
-    });
+    write_binary(
+        path_a,
+        make_single_label_metadata("demand", "MW"),
+        [](const std::vector<int64_t>& dims, size_t /*k*/) { return static_cast<double>(dims[0]); }
+    );
+    write_binary(
+        path_b,
+        make_single_label_metadata("price", "USD"),
+        [](const std::vector<int64_t>& dims, size_t /*k*/) { return static_cast<double>(dims[1]); }
+    );
 
     auto a = BinaryFile::open_file(path_a, 'r');
     auto b = BinaryFile::open_file(path_b, 'r');
@@ -566,7 +565,7 @@ TEST_F(ExpressionFixture, MirrorTimeNonTimeMismatchAThrows) {
     // md_a: block as NON-time. md_b: block as monthly time. Symmetric reject.
     auto md_a = BinaryMetadata::from_element(
         Element()
-            .set("version", "1")
+            .set("version", "2")
             .set("initial_datetime", "2025-01-01T00:00:00")
             .set("unit", "MW")
             .set("dimensions", {"scenario", "block"})
@@ -575,7 +574,7 @@ TEST_F(ExpressionFixture, MirrorTimeNonTimeMismatchAThrows) {
     );
     auto md_b = BinaryMetadata::from_element(
         Element()
-            .set("version", "1")
+            .set("version", "2")
             .set("initial_datetime", "2025-01-01T00:00:00")
             .set("unit", "MW")
             .set("dimensions", {"scenario", "block"})
@@ -584,8 +583,8 @@ TEST_F(ExpressionFixture, MirrorTimeNonTimeMismatchAThrows) {
             .set("frequencies", {"monthly"})
             .set("labels", {"v1", "v2"})
     );
-    write_qvr(path_a, md_a, [](const std::vector<int64_t>&, size_t) { return 1.0; });
-    write_qvr(path_b, md_b, [](const std::vector<int64_t>&, size_t) { return 1.0; });
+    write_binary(path_a, md_a, [](const std::vector<int64_t>&, size_t) { return 1.0; });
+    write_binary(path_b, md_b, [](const std::vector<int64_t>&, size_t) { return 1.0; });
     auto a = BinaryFile::open_file(path_a, 'r');
     auto b = BinaryFile::open_file(path_b, 'r');
     EXPECT_THROW({ auto e = Expression(a) + Expression(b); }, std::runtime_error);
@@ -595,7 +594,7 @@ TEST_F(ExpressionFixture, MirrorTimeNonTimeMismatchBThrows) {
     // md_a: block as monthly time. md_b: block as NON-time. Pre-existing direction.
     auto md_a = BinaryMetadata::from_element(
         Element()
-            .set("version", "1")
+            .set("version", "2")
             .set("initial_datetime", "2025-01-01T00:00:00")
             .set("unit", "MW")
             .set("dimensions", {"scenario", "block"})
@@ -606,15 +605,15 @@ TEST_F(ExpressionFixture, MirrorTimeNonTimeMismatchBThrows) {
     );
     auto md_b = BinaryMetadata::from_element(
         Element()
-            .set("version", "1")
+            .set("version", "2")
             .set("initial_datetime", "2025-01-01T00:00:00")
             .set("unit", "MW")
             .set("dimensions", {"scenario", "block"})
             .set("dimension_sizes", {3, 12})
             .set("labels", {"v1", "v2"})
     );
-    write_qvr(path_a, md_a, [](const std::vector<int64_t>&, size_t) { return 1.0; });
-    write_qvr(path_b, md_b, [](const std::vector<int64_t>&, size_t) { return 1.0; });
+    write_binary(path_a, md_a, [](const std::vector<int64_t>&, size_t) { return 1.0; });
+    write_binary(path_b, md_b, [](const std::vector<int64_t>&, size_t) { return 1.0; });
     auto a = BinaryFile::open_file(path_a, 'r');
     auto b = BinaryFile::open_file(path_b, 'r');
     EXPECT_THROW({ auto e = Expression(a) + Expression(b); }, std::runtime_error);
@@ -625,7 +624,7 @@ TEST_F(ExpressionFixture, ParentDimMatchByNameAcceptsCrossPosition) {
     // Same parent NAME, different operand indices. Must accept.
     auto md_a = BinaryMetadata::from_element(
         Element()
-            .set("version", "1")
+            .set("version", "2")
             .set("initial_datetime", "2025-01-01T00:00:00")
             .set("unit", "MW")
             .set("dimensions", {"month", "extra", "day"})
@@ -636,7 +635,7 @@ TEST_F(ExpressionFixture, ParentDimMatchByNameAcceptsCrossPosition) {
     );
     auto md_b = BinaryMetadata::from_element(
         Element()
-            .set("version", "1")
+            .set("version", "2")
             .set("initial_datetime", "2025-01-01T00:00:00")
             .set("unit", "MW")
             .set("dimensions", {"extra", "month", "day"})
@@ -645,8 +644,8 @@ TEST_F(ExpressionFixture, ParentDimMatchByNameAcceptsCrossPosition) {
             .set("frequencies", {"monthly", "daily"})
             .set("labels", {"v1", "v2"})
     );
-    write_qvr(path_a, md_a, [](const std::vector<int64_t>&, size_t) { return 1.0; });
-    write_qvr(path_b, md_b, [](const std::vector<int64_t>&, size_t) { return 1.0; });
+    write_binary(path_a, md_a, [](const std::vector<int64_t>&, size_t) { return 1.0; });
+    write_binary(path_b, md_b, [](const std::vector<int64_t>&, size_t) { return 1.0; });
     auto a = BinaryFile::open_file(path_a, 'r');
     auto b = BinaryFile::open_file(path_b, 'r');
     EXPECT_NO_THROW({
@@ -663,7 +662,7 @@ TEST_F(ExpressionFixture, ParentDimNameMismatchThrows) {
     // validation succeeds — only the cross-operand parent-name check distinguishes them.
     auto md_a = BinaryMetadata::from_element(
         Element()
-            .set("version", "1")
+            .set("version", "2")
             .set("initial_datetime", "2025-01-01T00:00:00")
             .set("unit", "MW")
             .set("dimensions", {"month", "block"})
@@ -674,7 +673,7 @@ TEST_F(ExpressionFixture, ParentDimNameMismatchThrows) {
     );
     auto md_b = BinaryMetadata::from_element(
         Element()
-            .set("version", "1")
+            .set("version", "2")
             .set("initial_datetime", "2025-01-01T00:00:00")
             .set("unit", "MW")
             .set("dimensions", {"stage", "block"})
@@ -683,8 +682,8 @@ TEST_F(ExpressionFixture, ParentDimNameMismatchThrows) {
             .set("frequencies", {"monthly", "daily"})
             .set("labels", {"v1", "v2"})
     );
-    write_qvr(path_a, md_a, [](const std::vector<int64_t>&, size_t) { return 1.0; });
-    write_qvr(path_b, md_b, [](const std::vector<int64_t>&, size_t) { return 1.0; });
+    write_binary(path_a, md_a, [](const std::vector<int64_t>&, size_t) { return 1.0; });
+    write_binary(path_b, md_b, [](const std::vector<int64_t>&, size_t) { return 1.0; });
     auto a = BinaryFile::open_file(path_a, 'r');
     auto b = BinaryFile::open_file(path_b, 'r');
     EXPECT_THROW({ auto e = Expression(a) + Expression(b); }, std::runtime_error);
@@ -692,10 +691,10 @@ TEST_F(ExpressionFixture, ParentDimNameMismatchThrows) {
 
 TEST_F(ExpressionFixture, SubtractTwoFiles) {
     auto md = make_simple_metadata();
-    write_qvr(path_a, md, [](const std::vector<int64_t>& dims, size_t k) {
+    write_binary(path_a, md, [](const std::vector<int64_t>& dims, size_t k) {
         return static_cast<double>(dims[0] * 100 + dims[1] * 10 + static_cast<int64_t>(k) + 50);
     });
-    write_qvr(path_b, md, [](const std::vector<int64_t>& dims, size_t k) {
+    write_binary(path_b, md, [](const std::vector<int64_t>& dims, size_t k) {
         return static_cast<double>(dims[0] * 10 + dims[1] + static_cast<int64_t>(k));
     });
     auto a = BinaryFile::open_file(path_a, 'r');
@@ -714,10 +713,10 @@ TEST_F(ExpressionFixture, SubtractTwoFiles) {
 
 TEST_F(ExpressionFixture, MultiplyTwoFiles) {
     auto md = make_simple_metadata();
-    write_qvr(path_a, md, [](const std::vector<int64_t>& dims, size_t k) {
+    write_binary(path_a, md, [](const std::vector<int64_t>& dims, size_t k) {
         return static_cast<double>(dims[0] + dims[1] + static_cast<int64_t>(k) + 1);  // [1..]
     });
-    write_qvr(path_b, md, [](const std::vector<int64_t>& dims, size_t k) {
+    write_binary(path_b, md, [](const std::vector<int64_t>& dims, size_t k) {
         return static_cast<double>(dims[0] * 2 + static_cast<int64_t>(k) + 1);
     });
     auto a = BinaryFile::open_file(path_a, 'r');
@@ -736,10 +735,10 @@ TEST_F(ExpressionFixture, MultiplyTwoFiles) {
 
 TEST_F(ExpressionFixture, DivideTwoFiles) {
     auto md = make_simple_metadata();
-    write_qvr(path_a, md, [](const std::vector<int64_t>& dims, size_t k) {
+    write_binary(path_a, md, [](const std::vector<int64_t>& dims, size_t k) {
         return static_cast<double>(dims[0] * 100 + dims[1] * 10 + static_cast<int64_t>(k) + 100);
     });
-    write_qvr(path_b, md, [](const std::vector<int64_t>& dims, size_t k) {
+    write_binary(path_b, md, [](const std::vector<int64_t>& dims, size_t k) {
         return static_cast<double>(dims[0] + dims[1] + static_cast<int64_t>(k) + 1);  // never zero
     });
     auto a = BinaryFile::open_file(path_a, 'r');
@@ -758,7 +757,7 @@ TEST_F(ExpressionFixture, DivideTwoFiles) {
 
 TEST_F(ExpressionFixture, ScalarBroadcastAddLeft) {
     auto md = make_simple_metadata();
-    write_qvr(path_a, md, [](const std::vector<int64_t>& dims, size_t k) {
+    write_binary(path_a, md, [](const std::vector<int64_t>& dims, size_t k) {
         return static_cast<double>(dims[0] * 100 + dims[1] * 10 + static_cast<int64_t>(k));
     });
     auto a = BinaryFile::open_file(path_a, 'r');
@@ -775,7 +774,7 @@ TEST_F(ExpressionFixture, ScalarBroadcastAddLeft) {
 
 TEST_F(ExpressionFixture, ScalarBroadcastSubtractRight) {
     auto md = make_simple_metadata();
-    write_qvr(path_a, md, [](const std::vector<int64_t>& dims, size_t k) {
+    write_binary(path_a, md, [](const std::vector<int64_t>& dims, size_t k) {
         return static_cast<double>(dims[0] * 100 + dims[1] * 10 + static_cast<int64_t>(k) + 50);
     });
     auto a = BinaryFile::open_file(path_a, 'r');
@@ -792,7 +791,7 @@ TEST_F(ExpressionFixture, ScalarBroadcastSubtractRight) {
 
 TEST_F(ExpressionFixture, ScalarBroadcastSubtractLeft) {
     auto md = make_simple_metadata();
-    write_qvr(path_a, md, [](const std::vector<int64_t>& dims, size_t k) {
+    write_binary(path_a, md, [](const std::vector<int64_t>& dims, size_t k) {
         return static_cast<double>(dims[0] + dims[1] + static_cast<int64_t>(k));
     });
     auto a = BinaryFile::open_file(path_a, 'r');
@@ -809,7 +808,7 @@ TEST_F(ExpressionFixture, ScalarBroadcastSubtractLeft) {
 
 TEST_F(ExpressionFixture, ScalarBroadcastMultiplyRight) {
     auto md = make_simple_metadata();
-    write_qvr(path_a, md, [](const std::vector<int64_t>& dims, size_t k) {
+    write_binary(path_a, md, [](const std::vector<int64_t>& dims, size_t k) {
         return static_cast<double>(dims[0] + dims[1] + static_cast<int64_t>(k));
     });
     auto a = BinaryFile::open_file(path_a, 'r');
@@ -826,7 +825,7 @@ TEST_F(ExpressionFixture, ScalarBroadcastMultiplyRight) {
 
 TEST_F(ExpressionFixture, ScalarBroadcastMultiplyLeft) {
     auto md = make_simple_metadata();
-    write_qvr(path_a, md, [](const std::vector<int64_t>& dims, size_t k) {
+    write_binary(path_a, md, [](const std::vector<int64_t>& dims, size_t k) {
         return static_cast<double>(dims[0] * 5 + dims[1] + static_cast<int64_t>(k));
     });
     auto a = BinaryFile::open_file(path_a, 'r');
@@ -843,7 +842,7 @@ TEST_F(ExpressionFixture, ScalarBroadcastMultiplyLeft) {
 
 TEST_F(ExpressionFixture, ScalarBroadcastDivideRight) {
     auto md = make_simple_metadata();
-    write_qvr(path_a, md, [](const std::vector<int64_t>& dims, size_t k) {
+    write_binary(path_a, md, [](const std::vector<int64_t>& dims, size_t k) {
         return static_cast<double>(dims[0] * 100 + dims[1] * 10 + static_cast<int64_t>(k) + 100);
     });
     auto a = BinaryFile::open_file(path_a, 'r');
@@ -860,7 +859,7 @@ TEST_F(ExpressionFixture, ScalarBroadcastDivideRight) {
 
 TEST_F(ExpressionFixture, ScalarBroadcastDivideLeft) {
     auto md = make_simple_metadata();
-    write_qvr(path_a, md, [](const std::vector<int64_t>& dims, size_t k) {
+    write_binary(path_a, md, [](const std::vector<int64_t>& dims, size_t k) {
         return static_cast<double>(dims[0] + dims[1] + static_cast<int64_t>(k) + 1);  // never zero
     });
     auto a = BinaryFile::open_file(path_a, 'r');
@@ -878,7 +877,7 @@ TEST_F(ExpressionFixture, ScalarBroadcastDivideLeft) {
 TEST_F(ExpressionFixture, BroadcastSizeOneDim) {
     auto md_a = BinaryMetadata::from_element(
         Element()
-            .set("version", "1")
+            .set("version", "2")
             .set("initial_datetime", "2025-01-01T00:00:00")
             .set("unit", "MW")
             .set("dimensions", {"row", "col"})
@@ -887,7 +886,7 @@ TEST_F(ExpressionFixture, BroadcastSizeOneDim) {
     );
     auto md_b = BinaryMetadata::from_element(
         Element()
-            .set("version", "1")
+            .set("version", "2")
             .set("initial_datetime", "2025-01-01T00:00:00")
             .set("unit", "MW")
             .set("dimensions", {"row", "col"})
@@ -895,11 +894,11 @@ TEST_F(ExpressionFixture, BroadcastSizeOneDim) {
             .set("labels", {"v1", "v2"})
     );
     // a: a[r,c,k] = r*100 + c*10 + k
-    write_qvr(path_a, md_a, [](const std::vector<int64_t>& dims, size_t k) {
+    write_binary(path_a, md_a, [](const std::vector<int64_t>& dims, size_t k) {
         return static_cast<double>(dims[0] * 100 + dims[1] * 10 + static_cast<int64_t>(k));
     });
     // b: single row r=1; b[1,c,k] = c*1000 + k
-    write_qvr(path_b, md_b, [](const std::vector<int64_t>& dims, size_t k) {
+    write_binary(path_b, md_b, [](const std::vector<int64_t>& dims, size_t k) {
         return static_cast<double>(dims[1] * 1000 + static_cast<int64_t>(k));
     });
 
@@ -927,7 +926,7 @@ TEST_F(ExpressionFixture, BroadcastSizeOneDim) {
 TEST_F(ExpressionFixture, BroadcastLabelsAxis) {
     auto md_a = BinaryMetadata::from_element(
         Element()
-            .set("version", "1")
+            .set("version", "2")
             .set("initial_datetime", "2025-01-01T00:00:00")
             .set("unit", "MW")
             .set("dimensions", {"row", "col"})
@@ -936,7 +935,7 @@ TEST_F(ExpressionFixture, BroadcastLabelsAxis) {
     );  // 1 label
     auto md_b = BinaryMetadata::from_element(
         Element()
-            .set("version", "1")
+            .set("version", "2")
             .set("initial_datetime", "2025-01-01T00:00:00")
             .set("unit", "MW")
             .set("dimensions", {"row", "col"})
@@ -944,11 +943,11 @@ TEST_F(ExpressionFixture, BroadcastLabelsAxis) {
             .set("labels", {"l1", "l2", "l3"})
     );  // 3 labels
     // a: a[r,c,0] = r*10 + c (only one label)
-    write_qvr(path_a, md_a, [](const std::vector<int64_t>& dims, size_t /*k*/) {
+    write_binary(path_a, md_a, [](const std::vector<int64_t>& dims, size_t /*k*/) {
         return static_cast<double>(dims[0] * 10 + dims[1]);
     });
     // b: b[r,c,k] = r*100 + c*10 + k (3 labels: k=0,1,2)
-    write_qvr(path_b, md_b, [](const std::vector<int64_t>& dims, size_t k) {
+    write_binary(path_b, md_b, [](const std::vector<int64_t>& dims, size_t k) {
         return static_cast<double>(dims[0] * 100 + dims[1] * 10 + static_cast<int64_t>(k));
     });
 
@@ -978,7 +977,7 @@ TEST_F(ExpressionFixture, UnionDimsAcrossOperands) {
     // lhs: [scenario=2, time=4 monthly]
     auto md_a = BinaryMetadata::from_element(
         Element()
-            .set("version", "1")
+            .set("version", "2")
             .set("initial_datetime", "2025-01-01T00:00:00")
             .set("unit", "MW")
             .set("dimensions", {"scenario", "time"})
@@ -990,7 +989,7 @@ TEST_F(ExpressionFixture, UnionDimsAcrossOperands) {
     // rhs: [time=4 monthly, stage=3]
     auto md_b = BinaryMetadata::from_element(
         Element()
-            .set("version", "1")
+            .set("version", "2")
             .set("initial_datetime", "2025-01-01T00:00:00")
             .set("unit", "MW")
             .set("dimensions", {"time", "stage"})
@@ -999,11 +998,11 @@ TEST_F(ExpressionFixture, UnionDimsAcrossOperands) {
             .set("frequencies", {"monthly"})
             .set("labels", {"v1"})
     );
-    write_qvr(path_a, md_a, [](const std::vector<int64_t>& dims, size_t /*k*/) {
+    write_binary(path_a, md_a, [](const std::vector<int64_t>& dims, size_t /*k*/) {
         // a[scenario, time] = scenario*10 + time
         return static_cast<double>(dims[0] * 10 + dims[1]);
     });
-    write_qvr(path_b, md_b, [](const std::vector<int64_t>& dims, size_t /*k*/) {
+    write_binary(path_b, md_b, [](const std::vector<int64_t>& dims, size_t /*k*/) {
         // b[time, stage] = time*100 + stage
         return static_cast<double>(dims[0] * 100 + dims[1]);
     });
@@ -1043,7 +1042,7 @@ TEST_F(ExpressionFixture, OperandDimsInDifferentOrder) {
     // same-set-swapped order).
     auto md_a = BinaryMetadata::from_element(
         Element()
-            .set("version", "1")
+            .set("version", "2")
             .set("initial_datetime", "2025-01-01T00:00:00")
             .set("unit", "MW")
             .set("dimensions", {"scenario", "time"})
@@ -1052,7 +1051,7 @@ TEST_F(ExpressionFixture, OperandDimsInDifferentOrder) {
     );
     auto md_b = BinaryMetadata::from_element(
         Element()
-            .set("version", "1")
+            .set("version", "2")
             .set("initial_datetime", "2025-01-01T00:00:00")
             .set("unit", "MW")
             .set("dimensions", {"time", "scenario"})  // swapped order
@@ -1060,11 +1059,11 @@ TEST_F(ExpressionFixture, OperandDimsInDifferentOrder) {
             .set("labels", {"v1"})
     );
     // a[scenario, time] = scenario*10 + time
-    write_qvr(path_a, md_a, [](const std::vector<int64_t>& dims, size_t /*k*/) {
+    write_binary(path_a, md_a, [](const std::vector<int64_t>& dims, size_t /*k*/) {
         return static_cast<double>(dims[0] * 10 + dims[1]);
     });
     // b[time, scenario] = time*100 + scenario
-    write_qvr(path_b, md_b, [](const std::vector<int64_t>& dims, size_t /*k*/) {
+    write_binary(path_b, md_b, [](const std::vector<int64_t>& dims, size_t /*k*/) {
         return static_cast<double>(dims[0] * 100 + dims[1]);
     });
 
@@ -1104,17 +1103,17 @@ TEST_F(ExpressionFixture, LargeGridCompletes) {
     // enough that any per-row allocation regression would manifest.
     auto md = BinaryMetadata::from_element(
         Element()
-            .set("version", "1")
+            .set("version", "2")
             .set("initial_datetime", "2025-01-01T00:00:00")
             .set("unit", "MW")
             .set("dimensions", {"row", "col"})
             .set("dimension_sizes", {50, 20})
             .set("labels", {"l1", "l2", "l3", "l4"})
     );
-    write_qvr(path_a, md, [](const std::vector<int64_t>& dims, size_t k) {
+    write_binary(path_a, md, [](const std::vector<int64_t>& dims, size_t k) {
         return static_cast<double>(dims[0] * 1000 + dims[1] * 10 + static_cast<int64_t>(k));
     });
-    write_qvr(path_b, md, [](const std::vector<int64_t>& dims, size_t k) {
+    write_binary(path_b, md, [](const std::vector<int64_t>& dims, size_t k) {
         return static_cast<double>(dims[0] + dims[1] * 100 + static_cast<int64_t>(k) * 7);
     });
 
@@ -1147,7 +1146,7 @@ TEST_F(ExpressionFixture, SaveFailsWhenInputIsOpenForWriting) {
     auto md = make_simple_metadata();
     auto writer = BinaryFile::open_file(path_a, 'w', md);
 
-    // Expression construction is fine — it only loads metadata from the .toml.
+    // Expression construction is fine — it only reads the metadata from the file's footer.
     // save() is where input files get opened for reading, which collides with the
     // active writer through BinaryFile's write_registry.
     Expression e(writer);
@@ -1169,10 +1168,10 @@ TEST_F(ExpressionFixture, SaveFailsWhenInputIsOpenForWriting) {
 
 TEST_F(ExpressionFixture, ImplicitConversionFromBinaryFile) {
     auto md = make_simple_metadata();
-    write_qvr(path_a, md, [](const std::vector<int64_t>& dims, size_t k) {
+    write_binary(path_a, md, [](const std::vector<int64_t>& dims, size_t k) {
         return static_cast<double>(dims[0] * 10 + dims[1] + static_cast<int64_t>(k));
     });
-    write_qvr(path_b, md, [](const std::vector<int64_t>& dims, size_t k) {
+    write_binary(path_b, md, [](const std::vector<int64_t>& dims, size_t k) {
         return static_cast<double>(dims[0] * 100 + dims[1] * 5 + static_cast<int64_t>(k) * 2);
     });
     auto a = BinaryFile::open_file(path_a, 'r');
@@ -1196,7 +1195,7 @@ TEST_F(ExpressionFixture, ImplicitConversionFromBinaryFile) {
 
 TEST_F(ExpressionFixture, AggregateSumOverNonTimeDim) {
     auto md = make_simple_metadata();
-    write_qvr(path_a, md, [](const std::vector<int64_t>& dims, size_t k) {
+    write_binary(path_a, md, [](const std::vector<int64_t>& dims, size_t k) {
         return static_cast<double>(dims[0] * 10 + dims[1] + static_cast<int64_t>(k));
     });
     auto a = BinaryFile::open_file(path_a, 'r');
@@ -1223,7 +1222,7 @@ TEST_F(ExpressionFixture, AggregateSumOverNonTimeDim) {
 
 TEST_F(ExpressionFixture, AggregateMeanOverNonTimeDim) {
     auto md = make_simple_metadata();
-    write_qvr(path_a, md, [](const std::vector<int64_t>& dims, size_t k) {
+    write_binary(path_a, md, [](const std::vector<int64_t>& dims, size_t k) {
         return static_cast<double>(dims[0] * 10 + dims[1] + static_cast<int64_t>(k));
     });
     auto a = BinaryFile::open_file(path_a, 'r');
@@ -1241,7 +1240,7 @@ TEST_F(ExpressionFixture, AggregateMeanOverNonTimeDim) {
 
 TEST_F(ExpressionFixture, AggregateMinOverNonTimeDim) {
     auto md = make_simple_metadata();
-    write_qvr(path_a, md, [](const std::vector<int64_t>& dims, size_t k) {
+    write_binary(path_a, md, [](const std::vector<int64_t>& dims, size_t k) {
         return static_cast<double>(dims[0] * 10 + dims[1] + static_cast<int64_t>(k));
     });
     auto a = BinaryFile::open_file(path_a, 'r');
@@ -1258,7 +1257,7 @@ TEST_F(ExpressionFixture, AggregateMinOverNonTimeDim) {
 
 TEST_F(ExpressionFixture, AggregateMaxOverNonTimeDim) {
     auto md = make_simple_metadata();
-    write_qvr(path_a, md, [](const std::vector<int64_t>& dims, size_t k) {
+    write_binary(path_a, md, [](const std::vector<int64_t>& dims, size_t k) {
         return static_cast<double>(dims[0] * 10 + dims[1] + static_cast<int64_t>(k));
     });
     auto a = BinaryFile::open_file(path_a, 'r');
@@ -1275,7 +1274,7 @@ TEST_F(ExpressionFixture, AggregateMaxOverNonTimeDim) {
 
 TEST_F(ExpressionFixture, AggregatePercentileOverNonTimeDim) {
     auto md = make_simple_metadata();
-    write_qvr(path_a, md, [](const std::vector<int64_t>& dims, size_t k) {
+    write_binary(path_a, md, [](const std::vector<int64_t>& dims, size_t k) {
         return static_cast<double>(dims[0] * 10 + dims[1] + static_cast<int64_t>(k));
     });
     auto a = BinaryFile::open_file(path_a, 'r');
@@ -1294,7 +1293,7 @@ TEST_F(ExpressionFixture, AggregatePercentileOverNonTimeDim) {
 TEST_F(ExpressionFixture, AggregateSumOverTimeDimSimple) {
     auto md = BinaryMetadata::from_element(
         Element()
-            .set("version", "1")
+            .set("version", "2")
             .set("initial_datetime", "2025-01-01T00:00:00")
             .set("unit", "MW")
             .set("dimensions", {"year", "scenario"})
@@ -1303,7 +1302,7 @@ TEST_F(ExpressionFixture, AggregateSumOverTimeDimSimple) {
             .set("frequencies", {"yearly"})
             .set("labels", {"v1"})
     );
-    write_qvr(path_a, md, [](const std::vector<int64_t>& dims, size_t) { return static_cast<double>(dims[0]); });
+    write_binary(path_a, md, [](const std::vector<int64_t>& dims, size_t) { return static_cast<double>(dims[0]); });
     auto a = BinaryFile::open_file(path_a, 'r');
     Expression(a).aggregate("year", ExpressionAggregate::Operation::Sum).save(path_out);
 
@@ -1319,7 +1318,7 @@ TEST_F(ExpressionFixture, AggregateSumOverTimeDimVariable) {
     // 31-day Jan/Mar, 30-day Apr.
     auto md = BinaryMetadata::from_element(
         Element()
-            .set("version", "1")
+            .set("version", "2")
             .set("initial_datetime", "2025-01-01T00:00:00")
             .set("unit", "MW")
             .set("dimensions", {"month", "block"})
@@ -1329,7 +1328,7 @@ TEST_F(ExpressionFixture, AggregateSumOverTimeDimVariable) {
             .set("labels", {"v1"})
     );
     // Fill every cell with 1.0 → sum over block at each month equals the number of days.
-    write_qvr(path_a, md, [](const std::vector<int64_t>&, size_t) { return 1.0; });
+    write_binary(path_a, md, [](const std::vector<int64_t>&, size_t) { return 1.0; });
     auto a = BinaryFile::open_file(path_a, 'r');
     Expression(a).aggregate("block", ExpressionAggregate::Operation::Sum).save(path_out);
 
@@ -1343,11 +1342,11 @@ TEST_F(ExpressionFixture, AggregateSumOverTimeDimVariable) {
 
 TEST_F(ExpressionFixture, AggregateSumOverInnermostTimeDimFromMidPeriodStart) {
     // year(2) x month(12) x day(31) from 2025-03-15. Only March 2025 starts on the 15th, so the
-    // March 2026 sum must cover all 31 days. Both the walk that writes the input (write_qvr) and
+    // March 2026 sum must cover all 31 days. Both the walk that writes the input (write_binary) and
     // the aggregate window used to start every March at day 15.
     auto md = BinaryMetadata::from_element(
         Element()
-            .set("version", "1")
+            .set("version", "2")
             .set("initial_datetime", "2025-03-15T00:00:00")
             .set("unit", "MW")
             .set("dimensions", {"year", "month", "day"})
@@ -1357,7 +1356,7 @@ TEST_F(ExpressionFixture, AggregateSumOverInnermostTimeDimFromMidPeriodStart) {
             .set("labels", {"v1"})
     );
     // Every visited cell is 1.0, so each output cell counts the days summed.
-    write_qvr(path_a, md, [](const std::vector<int64_t>&, size_t) { return 1.0; });
+    write_binary(path_a, md, [](const std::vector<int64_t>&, size_t) { return 1.0; });
     auto a = BinaryFile::open_file(path_a, 'r');
     Expression(a).aggregate("day", ExpressionAggregate::Operation::Sum).save(path_out);
 
@@ -1370,7 +1369,7 @@ TEST_F(ExpressionFixture, AggregateSumOverInnermostTimeDimFromMidPeriodStart) {
 TEST_F(ExpressionFixture, AggregateSumSkipsNaNs) {
     auto md = make_simple_metadata();
     const double kNan = std::numeric_limits<double>::quiet_NaN();
-    write_qvr(path_a, md, [kNan](const std::vector<int64_t>& dims, size_t k) {
+    write_binary(path_a, md, [kNan](const std::vector<int64_t>& dims, size_t k) {
         // Mark row=2 as NaN. Sum across row should skip it.
         if (dims[0] == 2) {
             return kNan;
@@ -1392,7 +1391,7 @@ TEST_F(ExpressionFixture, AggregateSumSkipsNaNs) {
 TEST_F(ExpressionFixture, AggregateAllNaNRangeProducesNaN) {
     auto md = make_simple_metadata();
     const double kNan = std::numeric_limits<double>::quiet_NaN();
-    write_qvr(path_a, md, [kNan](const std::vector<int64_t>&, size_t) { return kNan; });
+    write_binary(path_a, md, [kNan](const std::vector<int64_t>&, size_t) { return kNan; });
     auto a = BinaryFile::open_file(path_a, 'r');
     Expression(a).aggregate("row", ExpressionAggregate::Operation::Sum).save(path_out);
 
@@ -1409,7 +1408,7 @@ TEST_F(ExpressionFixture, AggregateTimeDimRewireParents) {
     // is 1 (month), should remap to 0 in output.
     auto md = BinaryMetadata::from_element(
         Element()
-            .set("version", "1")
+            .set("version", "2")
             .set("initial_datetime", "2025-02-01T00:00:00")
             .set("unit", "MW")
             .set("dimensions", {"scenario", "month", "block"})
@@ -1418,7 +1417,7 @@ TEST_F(ExpressionFixture, AggregateTimeDimRewireParents) {
             .set("frequencies", {"monthly", "daily"})
             .set("labels", {"v1"})
     );
-    write_qvr(path_a, md, [](const std::vector<int64_t>&, size_t) { return 1.0; });
+    write_binary(path_a, md, [](const std::vector<int64_t>&, size_t) { return 1.0; });
     auto a = BinaryFile::open_file(path_a, 'r');
     auto out = Expression(a).aggregate("scenario", ExpressionAggregate::Operation::Sum);
     const auto& m = out.get_metadata();
@@ -1435,7 +1434,7 @@ TEST_F(ExpressionFixture, AggregateReduceOutermostTimeDimWithChildren) {
     // was 0 (year). After reduction, month becomes orphan (parent=-1).
     auto md = BinaryMetadata::from_element(
         Element()
-            .set("version", "1")
+            .set("version", "2")
             .set("initial_datetime", "2025-01-01T00:00:00")
             .set("unit", "MW")
             .set("dimensions", {"year", "month"})
@@ -1444,7 +1443,7 @@ TEST_F(ExpressionFixture, AggregateReduceOutermostTimeDimWithChildren) {
             .set("frequencies", {"yearly", "monthly"})
             .set("labels", {"v1"})
     );
-    write_qvr(path_a, md, [](const std::vector<int64_t>&, size_t) { return 1.0; });
+    write_binary(path_a, md, [](const std::vector<int64_t>&, size_t) { return 1.0; });
     auto a = BinaryFile::open_file(path_a, 'r');
     auto out = Expression(a).aggregate("year", ExpressionAggregate::Operation::Sum);
     const auto& m = out.get_metadata();
@@ -1461,7 +1460,7 @@ TEST_F(ExpressionFixture, AggregateOutermostTimeDimFromMidYearStart) {
     // output month m must be calendar month m in memory, on disk, and after a reopen.
     auto md = BinaryMetadata::from_element(
         Element()
-            .set("version", "1")
+            .set("version", "2")
             .set("initial_datetime", "2025-03-01T00:00:00")
             .set("unit", "MW")
             .set("dimensions", {"year", "month"})
@@ -1470,7 +1469,7 @@ TEST_F(ExpressionFixture, AggregateOutermostTimeDimFromMidYearStart) {
             .set("frequencies", {"yearly", "monthly"})
             .set("labels", {"v1"})
     );
-    write_qvr(path_a, md, [](const std::vector<int64_t>& dims, size_t) {
+    write_binary(path_a, md, [](const std::vector<int64_t>& dims, size_t) {
         return static_cast<double>(100 * dims[0] + dims[1]);  // 2025-01/02 are never visited: NaN
     });
     auto a = BinaryFile::open_file(path_a, 'r');
@@ -1502,7 +1501,7 @@ TEST_F(ExpressionFixture, AggregateOutermostTimeDimFromMidDayStart) {
     // outermost; output hour h must be hour-of-day h, so the output starts at midnight.
     auto md = BinaryMetadata::from_element(
         Element()
-            .set("version", "1")
+            .set("version", "2")
             .set("initial_datetime", "2025-01-01T06:00:00")
             .set("unit", "MW")
             .set("dimensions", {"day", "hour"})
@@ -1511,7 +1510,7 @@ TEST_F(ExpressionFixture, AggregateOutermostTimeDimFromMidDayStart) {
             .set("frequencies", {"daily", "hourly"})
             .set("labels", {"v1"})
     );
-    write_qvr(path_a, md, [](const std::vector<int64_t>& dims, size_t) {
+    write_binary(path_a, md, [](const std::vector<int64_t>& dims, size_t) {
         return static_cast<double>(100 * dims[0] + dims[1]);  // Jan 1 00:00..05:00 are never visited: NaN
     });
     auto a = BinaryFile::open_file(path_a, 'r');
@@ -1539,7 +1538,7 @@ TEST_F(ExpressionFixture, AggregateOutermostTimeDimOverMonthAndDayFromMidYearSta
     // 2025-01-01 at (1, 1): day keeps no stale initial value of 15, and save walks the whole 2025 calendar.
     auto md = BinaryMetadata::from_element(
         Element()
-            .set("version", "1")
+            .set("version", "2")
             .set("initial_datetime", "2025-03-15T00:00:00")
             .set("unit", "MW")
             .set("dimensions", {"year", "month", "day"})
@@ -1548,7 +1547,7 @@ TEST_F(ExpressionFixture, AggregateOutermostTimeDimOverMonthAndDayFromMidYearSta
             .set("frequencies", {"yearly", "monthly", "daily"})
             .set("labels", {"v1"})
     );
-    write_qvr(path_a, md, [](const std::vector<int64_t>& dims, size_t) {
+    write_binary(path_a, md, [](const std::vector<int64_t>& dims, size_t) {
         return static_cast<double>(10000 * dims[0] + 100 * dims[1] + dims[2]);
     });
     auto a = BinaryFile::open_file(path_a, 'r');
@@ -1571,28 +1570,28 @@ TEST_F(ExpressionFixture, AggregateOutermostTimeDimOverMonthAndDayFromMidYearSta
 
 TEST_F(ExpressionFixture, AggregateDimensionNotFoundThrows) {
     auto md = make_simple_metadata();
-    write_qvr(path_a, md, [](const std::vector<int64_t>&, size_t) { return 1.0; });
+    write_binary(path_a, md, [](const std::vector<int64_t>&, size_t) { return 1.0; });
     auto a = BinaryFile::open_file(path_a, 'r');
     EXPECT_THROW(Expression(a).aggregate("nonexistent", ExpressionAggregate::Operation::Sum), std::runtime_error);
 }
 
 TEST_F(ExpressionFixture, AggregatePercentileMissingParamThrows) {
     auto md = make_simple_metadata();
-    write_qvr(path_a, md, [](const std::vector<int64_t>&, size_t) { return 1.0; });
+    write_binary(path_a, md, [](const std::vector<int64_t>&, size_t) { return 1.0; });
     auto a = BinaryFile::open_file(path_a, 'r');
     EXPECT_THROW(Expression(a).aggregate("row", ExpressionAggregate::Operation::Percentile), std::runtime_error);
 }
 
 TEST_F(ExpressionFixture, AggregateSumExtraParamThrows) {
     auto md = make_simple_metadata();
-    write_qvr(path_a, md, [](const std::vector<int64_t>&, size_t) { return 1.0; });
+    write_binary(path_a, md, [](const std::vector<int64_t>&, size_t) { return 1.0; });
     auto a = BinaryFile::open_file(path_a, 'r');
     EXPECT_THROW(Expression(a).aggregate("row", ExpressionAggregate::Operation::Sum, 0.5), std::runtime_error);
 }
 
 TEST_F(ExpressionFixture, AggregatePercentileOutOfRangeThrows) {
     auto md = make_simple_metadata();
-    write_qvr(path_a, md, [](const std::vector<int64_t>&, size_t) { return 1.0; });
+    write_binary(path_a, md, [](const std::vector<int64_t>&, size_t) { return 1.0; });
     auto a = BinaryFile::open_file(path_a, 'r');
     EXPECT_THROW(Expression(a).aggregate("row", ExpressionAggregate::Operation::Percentile, 1.5), std::runtime_error);
     EXPECT_THROW(Expression(a).aggregate("row", ExpressionAggregate::Operation::Percentile, -0.1), std::runtime_error);
@@ -1603,14 +1602,14 @@ TEST_F(ExpressionFixture, AggregateChained) {
     // (BinaryMetadata::validate() requires dimensions.size() >= 1).
     auto md = BinaryMetadata::from_element(
         Element()
-            .set("version", "1")
+            .set("version", "2")
             .set("initial_datetime", "2025-01-01T00:00:00")
             .set("unit", "MW")
             .set("dimensions", {"row", "col", "depth"})
             .set("dimension_sizes", {3, 2, 2})
             .set("labels", {"v1"})
     );
-    write_qvr(path_a, md, [](const std::vector<int64_t>&, size_t) { return 2.0; });
+    write_binary(path_a, md, [](const std::vector<int64_t>&, size_t) { return 2.0; });
     auto a = BinaryFile::open_file(path_a, 'r');
     Expression(a)
         .aggregate("row", ExpressionAggregate::Operation::Sum)
@@ -1626,10 +1625,10 @@ TEST_F(ExpressionFixture, AggregateChained) {
 
 TEST_F(ExpressionFixture, AggregateComposedWithBinary) {
     auto md = make_simple_metadata();
-    write_qvr(path_a, md, [](const std::vector<int64_t>& dims, size_t k) {
+    write_binary(path_a, md, [](const std::vector<int64_t>& dims, size_t k) {
         return static_cast<double>(dims[0] * 10 + dims[1] + static_cast<int64_t>(k));
     });
-    write_qvr(path_b, md, [](const std::vector<int64_t>& dims, size_t k) {
+    write_binary(path_b, md, [](const std::vector<int64_t>& dims, size_t k) {
         return static_cast<double>(dims[0] + dims[1] + static_cast<int64_t>(k));
     });
     auto a = BinaryFile::open_file(path_a, 'r');
@@ -1652,7 +1651,7 @@ TEST_F(ExpressionFixture, AggregateComposedWithBinary) {
 
 TEST_F(ExpressionFixture, AgentSumReducesLabels) {
     auto md = make_simple_metadata();
-    write_qvr(path_a, md, [](const std::vector<int64_t>& dims, size_t k) {
+    write_binary(path_a, md, [](const std::vector<int64_t>& dims, size_t k) {
         return static_cast<double>(dims[0] * 10 + dims[1] + static_cast<int64_t>(k));
     });
     auto a = BinaryFile::open_file(path_a, 'r');
@@ -1678,7 +1677,7 @@ TEST_F(ExpressionFixture, AgentSumReducesLabels) {
 
 TEST_F(ExpressionFixture, AgentMeanReducesLabels) {
     auto md = make_simple_metadata();
-    write_qvr(path_a, md, [](const std::vector<int64_t>& dims, size_t k) {
+    write_binary(path_a, md, [](const std::vector<int64_t>& dims, size_t k) {
         return static_cast<double>(dims[0] * 10 + dims[1] + static_cast<int64_t>(k));
     });
     auto a = BinaryFile::open_file(path_a, 'r');
@@ -1696,7 +1695,7 @@ TEST_F(ExpressionFixture, AgentMeanReducesLabels) {
 
 TEST_F(ExpressionFixture, AgentMinReducesLabels) {
     auto md = make_simple_metadata();
-    write_qvr(path_a, md, [](const std::vector<int64_t>& dims, size_t k) {
+    write_binary(path_a, md, [](const std::vector<int64_t>& dims, size_t k) {
         return static_cast<double>(dims[0] * 10 + dims[1] + static_cast<int64_t>(k));
     });
     auto a = BinaryFile::open_file(path_a, 'r');
@@ -1712,7 +1711,7 @@ TEST_F(ExpressionFixture, AgentMinReducesLabels) {
 
 TEST_F(ExpressionFixture, AgentMaxReducesLabels) {
     auto md = make_simple_metadata();
-    write_qvr(path_a, md, [](const std::vector<int64_t>& dims, size_t k) {
+    write_binary(path_a, md, [](const std::vector<int64_t>& dims, size_t k) {
         return static_cast<double>(dims[0] * 10 + dims[1] + static_cast<int64_t>(k));
     });
     auto a = BinaryFile::open_file(path_a, 'r');
@@ -1728,7 +1727,7 @@ TEST_F(ExpressionFixture, AgentMaxReducesLabels) {
 
 TEST_F(ExpressionFixture, AgentPercentileReducesLabels) {
     auto md = make_simple_metadata();
-    write_qvr(path_a, md, [](const std::vector<int64_t>& dims, size_t k) {
+    write_binary(path_a, md, [](const std::vector<int64_t>& dims, size_t k) {
         return static_cast<double>(dims[0] * 10 + dims[1] + static_cast<int64_t>(k));
     });
     auto a = BinaryFile::open_file(path_a, 'r');
@@ -1744,7 +1743,7 @@ TEST_F(ExpressionFixture, AgentPercentileReducesLabels) {
 TEST_F(ExpressionFixture, AgentSkipsNaNs) {
     auto md = make_simple_metadata();
     const double kNan = std::numeric_limits<double>::quiet_NaN();
-    write_qvr(path_a, md, [kNan](const std::vector<int64_t>& dims, size_t k) {
+    write_binary(path_a, md, [kNan](const std::vector<int64_t>& dims, size_t k) {
         if (k == 0) {
             return kNan;
         }
@@ -1762,7 +1761,7 @@ TEST_F(ExpressionFixture, AgentSkipsNaNs) {
 TEST_F(ExpressionFixture, AgentAllNaNProducesNaN) {
     auto md = make_simple_metadata();
     const double kNan = std::numeric_limits<double>::quiet_NaN();
-    write_qvr(path_a, md, [kNan](const std::vector<int64_t>&, size_t) { return kNan; });
+    write_binary(path_a, md, [kNan](const std::vector<int64_t>&, size_t) { return kNan; });
     auto a = BinaryFile::open_file(path_a, 'r');
     Expression(a).aggregate_agents(ExpressionAggregateAgents::Operation::Sum).save(path_out);
 
@@ -1775,7 +1774,7 @@ TEST_F(ExpressionFixture, AgentAllNaNProducesNaN) {
 TEST_F(ExpressionFixture, AgentPreservesDimensions) {
     auto md = BinaryMetadata::from_element(
         Element()
-            .set("version", "1")
+            .set("version", "2")
             .set("initial_datetime", "2025-01-01T00:00:00")
             .set("unit", "MW")
             .set("dimensions", {"year", "scenario"})
@@ -1784,7 +1783,7 @@ TEST_F(ExpressionFixture, AgentPreservesDimensions) {
             .set("frequencies", {"yearly"})
             .set("labels", {"v1", "v2", "v3"})
     );
-    write_qvr(path_a, md, [](const std::vector<int64_t>&, size_t) { return 1.0; });
+    write_binary(path_a, md, [](const std::vector<int64_t>&, size_t) { return 1.0; });
     auto a = BinaryFile::open_file(path_a, 'r');
     auto out = Expression(a).aggregate_agents(ExpressionAggregateAgents::Operation::Mean);
     const auto& m = out.get_metadata();
@@ -1803,14 +1802,14 @@ TEST_F(ExpressionFixture, AgentPreservesDimensions) {
 
 TEST_F(ExpressionFixture, AgentPercentileMissingParamThrows) {
     auto md = make_simple_metadata();
-    write_qvr(path_a, md, [](const std::vector<int64_t>&, size_t) { return 1.0; });
+    write_binary(path_a, md, [](const std::vector<int64_t>&, size_t) { return 1.0; });
     auto a = BinaryFile::open_file(path_a, 'r');
     EXPECT_THROW(Expression(a).aggregate_agents(ExpressionAggregateAgents::Operation::Percentile), std::runtime_error);
 }
 
 TEST_F(ExpressionFixture, AgentPercentileOutOfRangeThrows) {
     auto md = make_simple_metadata();
-    write_qvr(path_a, md, [](const std::vector<int64_t>&, size_t) { return 1.0; });
+    write_binary(path_a, md, [](const std::vector<int64_t>&, size_t) { return 1.0; });
     auto a = BinaryFile::open_file(path_a, 'r');
     EXPECT_THROW(
         Expression(a).aggregate_agents(ExpressionAggregateAgents::Operation::Percentile, 1.5),
@@ -1824,7 +1823,7 @@ TEST_F(ExpressionFixture, AgentPercentileOutOfRangeThrows) {
 
 TEST_F(ExpressionFixture, AgentChainedAfterAggregate) {
     auto md = make_simple_metadata();
-    write_qvr(path_a, md, [](const std::vector<int64_t>&, size_t) { return 3.0; });
+    write_binary(path_a, md, [](const std::vector<int64_t>&, size_t) { return 3.0; });
     auto a = BinaryFile::open_file(path_a, 'r');
     // One aggregation enum: the same spelling drives both the dimension and the label-axis reduction.
     Expression(a)
@@ -1842,7 +1841,7 @@ TEST_F(ExpressionFixture, AgentChainedAfterAggregate) {
 
 TEST_F(ExpressionFixture, AgentSaveProducesReadableFile) {
     auto md = make_simple_metadata();
-    write_qvr(path_a, md, [](const std::vector<int64_t>& dims, size_t k) {
+    write_binary(path_a, md, [](const std::vector<int64_t>& dims, size_t k) {
         return static_cast<double>(dims[0] + dims[1] + static_cast<int64_t>(k));
     });
     auto a = BinaryFile::open_file(path_a, 'r');
@@ -1858,10 +1857,10 @@ TEST_F(ExpressionFixture, AgentSaveProducesReadableFile) {
 
 TEST_F(ExpressionFixture, SaveAcceptsClosedInputs) {
     auto md = make_simple_metadata();
-    write_qvr(path_a, md, [](const std::vector<int64_t>& dims, size_t k) {
+    write_binary(path_a, md, [](const std::vector<int64_t>& dims, size_t k) {
         return static_cast<double>(dims[0] * 10 + dims[1] + static_cast<int64_t>(k));
     });
-    write_qvr(path_b, md, [](const std::vector<int64_t>&, size_t) { return 1.0; });
+    write_binary(path_b, md, [](const std::vector<int64_t>&, size_t) { return 1.0; });
 
     BinaryFile a(path_a);  // unopened; metadata loaded from disk at Expression construction
     BinaryFile b(path_b);
@@ -1886,10 +1885,10 @@ TEST_F(ExpressionFixture, SaveAcceptsClosedInputs) {
 
 TEST_F(ExpressionFixture, SaveDoesNotMutatePreOpenedInputs) {
     auto md = make_simple_metadata();
-    write_qvr(path_a, md, [](const std::vector<int64_t>& dims, size_t k) {
+    write_binary(path_a, md, [](const std::vector<int64_t>& dims, size_t k) {
         return static_cast<double>(dims[0] + dims[1] + static_cast<int64_t>(k));
     });
-    write_qvr(path_b, md, [](const std::vector<int64_t>&, size_t) { return 7.0; });
+    write_binary(path_b, md, [](const std::vector<int64_t>&, size_t) { return 7.0; });
 
     auto a = BinaryFile::open_file(path_a, 'r');  // pre-opened by caller
     BinaryFile b(path_b);                         // closed
@@ -1914,7 +1913,7 @@ TEST_F(ExpressionFixture, SaveDoesNotMutatePreOpenedInputs) {
 
 TEST_F(ExpressionFixture, SaveReleasesInternalHandlesOnDestruction) {
     auto md = make_simple_metadata();
-    write_qvr(path_a, md, [](const std::vector<int64_t>&, size_t) { return 1.0; });
+    write_binary(path_a, md, [](const std::vector<int64_t>&, size_t) { return 1.0; });
 
     {
         BinaryFile a(path_a);
@@ -1929,7 +1928,7 @@ TEST_F(ExpressionFixture, SaveReleasesInternalHandlesOnDestruction) {
 
 TEST_F(ExpressionFixture, UnaryNegate) {
     auto md = make_simple_metadata();
-    write_qvr(path_a, md, [](const std::vector<int64_t>& dims, size_t k) {
+    write_binary(path_a, md, [](const std::vector<int64_t>& dims, size_t k) {
         return static_cast<double>(dims[0] * 100 + dims[1] * 10 + static_cast<int64_t>(k));
     });
     auto a = BinaryFile::open_file(path_a, 'r');
@@ -1946,7 +1945,7 @@ TEST_F(ExpressionFixture, UnaryNegate) {
 
 TEST_F(ExpressionFixture, UnaryAbs) {
     auto md = make_simple_metadata();
-    write_qvr(path_a, md, [](const std::vector<int64_t>& dims, size_t k) {
+    write_binary(path_a, md, [](const std::vector<int64_t>& dims, size_t k) {
         // Alternate sign so abs has work to do.
         const double v = static_cast<double>(dims[0] * 10 + dims[1] + static_cast<int64_t>(k));
         return (dims[0] % 2 == 0) ? -v : v;
@@ -1965,7 +1964,7 @@ TEST_F(ExpressionFixture, UnaryAbs) {
 
 TEST_F(ExpressionFixture, UnarySqrt) {
     auto md = make_simple_metadata();
-    write_qvr(path_a, md, [](const std::vector<int64_t>& dims, size_t k) {
+    write_binary(path_a, md, [](const std::vector<int64_t>& dims, size_t k) {
         return static_cast<double>(dims[0] * 100 + dims[1] * 10 + static_cast<int64_t>(k) + 1);  // > 0
     });
     auto a = BinaryFile::open_file(path_a, 'r');
@@ -1982,7 +1981,7 @@ TEST_F(ExpressionFixture, UnarySqrt) {
 
 TEST_F(ExpressionFixture, UnarySqrtPropagatesNaNOnNegative) {
     auto md = make_simple_metadata();
-    write_qvr(path_a, md, [](const std::vector<int64_t>&, size_t) { return -1.0; });
+    write_binary(path_a, md, [](const std::vector<int64_t>&, size_t) { return -1.0; });
     auto a = BinaryFile::open_file(path_a, 'r');
     Expression e = sqrt(Expression(a));
     e.save(path_out);
@@ -1995,7 +1994,7 @@ TEST_F(ExpressionFixture, UnarySqrtPropagatesNaNOnNegative) {
 
 TEST_F(ExpressionFixture, UnaryLog) {
     auto md = make_simple_metadata();
-    write_qvr(path_a, md, [](const std::vector<int64_t>& dims, size_t k) {
+    write_binary(path_a, md, [](const std::vector<int64_t>& dims, size_t k) {
         return static_cast<double>(dims[0] * 10 + dims[1] + static_cast<int64_t>(k) + 1);  // > 0
     });
     auto a = BinaryFile::open_file(path_a, 'r');
@@ -2013,7 +2012,7 @@ TEST_F(ExpressionFixture, UnaryLog) {
 TEST_F(ExpressionFixture, UnaryExp) {
     auto md = make_simple_metadata();
     // Small magnitudes keep exp() in a comfortable numerical range.
-    write_qvr(path_a, md, [](const std::vector<int64_t>& dims, size_t k) {
+    write_binary(path_a, md, [](const std::vector<int64_t>& dims, size_t k) {
         return static_cast<double>(dims[0] + dims[1] + static_cast<int64_t>(k)) * 0.1;
     });
     auto a = BinaryFile::open_file(path_a, 'r');
@@ -2030,7 +2029,7 @@ TEST_F(ExpressionFixture, UnaryExp) {
 
 TEST_F(ExpressionFixture, UnaryMetadataPreserved) {
     auto md = make_simple_metadata();
-    write_qvr(path_a, md, [](const std::vector<int64_t>&, size_t) { return 1.0; });
+    write_binary(path_a, md, [](const std::vector<int64_t>&, size_t) { return 1.0; });
     auto a = BinaryFile::open_file(path_a, 'r');
     Expression neg = -Expression(a);
 
@@ -2048,7 +2047,7 @@ TEST_F(ExpressionFixture, UnaryMetadataPreserved) {
 
 TEST_F(ExpressionFixture, UnaryComposes) {
     auto md = make_simple_metadata();
-    write_qvr(path_a, md, [](const std::vector<int64_t>& dims, size_t k) {
+    write_binary(path_a, md, [](const std::vector<int64_t>& dims, size_t k) {
         return static_cast<double>(dims[0] * 10 + dims[1] + static_cast<int64_t>(k));
     });
     auto a = BinaryFile::open_file(path_a, 'r');
@@ -2066,10 +2065,10 @@ TEST_F(ExpressionFixture, UnaryComposes) {
 TEST_F(ExpressionFixture, UnaryComposesWithBinary) {
     // Spot-check that -(a + b) parses cleanly and produces the expected result.
     auto md = make_simple_metadata();
-    write_qvr(path_a, md, [](const std::vector<int64_t>& dims, size_t k) {
+    write_binary(path_a, md, [](const std::vector<int64_t>& dims, size_t k) {
         return static_cast<double>(dims[0] + dims[1] + static_cast<int64_t>(k));
     });
-    write_qvr(path_b, md, [](const std::vector<int64_t>& dims, size_t k) {
+    write_binary(path_b, md, [](const std::vector<int64_t>& dims, size_t k) {
         return static_cast<double>(dims[0] * 2 + dims[1] + static_cast<int64_t>(k));
     });
     auto a = BinaryFile::open_file(path_a, 'r');
@@ -2089,13 +2088,13 @@ TEST_F(ExpressionFixture, UnaryComposesWithBinary) {
 TEST_F(ExpressionFixture, IfElseSelectsByCondition) {
     // cond: nonzero at row 1, zero at rows 2-3
     auto md = make_simple_metadata();
-    write_qvr(path_a, md, [](const std::vector<int64_t>& dims, size_t /*k*/) {
+    write_binary(path_a, md, [](const std::vector<int64_t>& dims, size_t /*k*/) {
         return (dims[0] == 1) ? 1.0 : 0.0;  // condition
     });
-    write_qvr(path_b, md, [](const std::vector<int64_t>& dims, size_t k) {
+    write_binary(path_b, md, [](const std::vector<int64_t>& dims, size_t k) {
         return static_cast<double>(dims[0] * 100 + dims[1] * 10 + static_cast<int64_t>(k));  // then
     });
-    write_qvr(path_c, md, [](const std::vector<int64_t>& dims, size_t k) {
+    write_binary(path_c, md, [](const std::vector<int64_t>& dims, size_t k) {
         return -static_cast<double>(dims[0] * 100 + dims[1] * 10 + static_cast<int64_t>(k));  // else
     });
 
@@ -2120,11 +2119,11 @@ TEST_F(ExpressionFixture, IfElsePropagatesNaNInCondition) {
     auto md = make_simple_metadata();
     const double nan_v = std::numeric_limits<double>::quiet_NaN();
     // cond: NaN at (1,1), 1 elsewhere
-    write_qvr(path_a, md, [&](const std::vector<int64_t>& dims, size_t /*k*/) {
+    write_binary(path_a, md, [&](const std::vector<int64_t>& dims, size_t /*k*/) {
         return (dims[0] == 1 && dims[1] == 1) ? nan_v : 1.0;
     });
-    write_qvr(path_b, md, [](const std::vector<int64_t>&, size_t) { return 7.0; });
-    write_qvr(path_c, md, [](const std::vector<int64_t>&, size_t) { return -7.0; });
+    write_binary(path_b, md, [](const std::vector<int64_t>&, size_t) { return 7.0; });
+    write_binary(path_c, md, [](const std::vector<int64_t>&, size_t) { return -7.0; });
 
     auto cond = BinaryFile::open_file(path_a, 'r');
     auto then_v = BinaryFile::open_file(path_b, 'r');
@@ -2145,9 +2144,9 @@ TEST_F(ExpressionFixture, IfElseUnselectedBranchNaNDoesNotPropagate) {
     auto md = make_simple_metadata();
     const double nan_v = std::numeric_limits<double>::quiet_NaN();
     // cond is always 1 (true) -> only `then` matters; else NaN is irrelevant.
-    write_qvr(path_a, md, [](const std::vector<int64_t>&, size_t) { return 1.0; });
-    write_qvr(path_b, md, [](const std::vector<int64_t>&, size_t) { return 42.0; });
-    write_qvr(path_c, md, [&](const std::vector<int64_t>&, size_t) { return nan_v; });
+    write_binary(path_a, md, [](const std::vector<int64_t>&, size_t) { return 1.0; });
+    write_binary(path_b, md, [](const std::vector<int64_t>&, size_t) { return 42.0; });
+    write_binary(path_c, md, [&](const std::vector<int64_t>&, size_t) { return nan_v; });
 
     auto cond = BinaryFile::open_file(path_a, 'r');
     auto then_v = BinaryFile::open_file(path_b, 'r');
@@ -2164,7 +2163,7 @@ TEST_F(ExpressionFixture, IfElseUnselectedBranchNaNDoesNotPropagate) {
 TEST_F(ExpressionFixture, IfElseBroadcastsConditionSizeOneDim) {
     auto md_cond = BinaryMetadata::from_element(
         Element()
-            .set("version", "1")
+            .set("version", "2")
             .set("initial_datetime", "2025-01-01T00:00:00")
             .set("unit", "flag")
             .set("dimensions", {"row", "col"})
@@ -2173,11 +2172,11 @@ TEST_F(ExpressionFixture, IfElseBroadcastsConditionSizeOneDim) {
     );
     auto md_full = make_simple_metadata();
     // cond at row=1 is [1, 0] for col=1, col=2 respectively (per-column mask)
-    write_qvr(path_a, md_cond, [](const std::vector<int64_t>& dims, size_t /*k*/) {
+    write_binary(path_a, md_cond, [](const std::vector<int64_t>& dims, size_t /*k*/) {
         return (dims[1] == 1) ? 1.0 : 0.0;
     });
-    write_qvr(path_b, md_full, [](const std::vector<int64_t>&, size_t) { return 100.0; });
-    write_qvr(path_c, md_full, [](const std::vector<int64_t>&, size_t) { return -100.0; });
+    write_binary(path_b, md_full, [](const std::vector<int64_t>&, size_t) { return 100.0; });
+    write_binary(path_c, md_full, [](const std::vector<int64_t>&, size_t) { return -100.0; });
 
     auto cond = BinaryFile::open_file(path_a, 'r');
     auto then_v = BinaryFile::open_file(path_b, 'r');
@@ -2200,7 +2199,7 @@ TEST_F(ExpressionFixture, IfElseBroadcastsConditionSizeOneDim) {
 TEST_F(ExpressionFixture, IfElseBroadcastsLabels) {
     auto md_single = BinaryMetadata::from_element(
         Element()
-            .set("version", "1")
+            .set("version", "2")
             .set("initial_datetime", "2025-01-01T00:00:00")
             .set("unit", "flag")
             .set("dimensions", {"row", "col"})
@@ -2208,13 +2207,13 @@ TEST_F(ExpressionFixture, IfElseBroadcastsLabels) {
             .set("labels", {"only"})
     );                                      // 1 label
     auto md_full = make_simple_metadata();  // 2 labels
-    write_qvr(path_a, md_single, [](const std::vector<int64_t>& dims, size_t /*k*/) {
+    write_binary(path_a, md_single, [](const std::vector<int64_t>& dims, size_t /*k*/) {
         return (dims[0] == 1) ? 1.0 : 0.0;
     });
-    write_qvr(path_b, md_full, [](const std::vector<int64_t>& dims, size_t k) {
+    write_binary(path_b, md_full, [](const std::vector<int64_t>& dims, size_t k) {
         return static_cast<double>(dims[0] * 10 + dims[1] + static_cast<int64_t>(k));
     });
-    write_qvr(path_c, md_full, [](const std::vector<int64_t>& dims, size_t k) {
+    write_binary(path_c, md_full, [](const std::vector<int64_t>& dims, size_t k) {
         return -static_cast<double>(dims[0] * 10 + dims[1] + static_cast<int64_t>(k));
     });
 
@@ -2237,11 +2236,11 @@ TEST_F(ExpressionFixture, IfElseBroadcastsLabels) {
 
 TEST_F(ExpressionFixture, IfElseSingleLabelOperandsTakeThenLabels) {
     // Every operand has a single label, each named differently: the output takes the then label.
-    write_qvr(path_a, make_single_label_metadata("c", "flag"), [](const std::vector<int64_t>& dims, size_t /*k*/) {
+    write_binary(path_a, make_single_label_metadata("c", "flag"), [](const std::vector<int64_t>& dims, size_t /*k*/) {
         return (dims[0] == 1) ? 1.0 : 0.0;
     });
-    write_qvr(path_b, make_single_label_metadata("t"), [](const std::vector<int64_t>&, size_t) { return 10.0; });
-    write_qvr(path_c, make_single_label_metadata("e"), [](const std::vector<int64_t>&, size_t) { return 20.0; });
+    write_binary(path_b, make_single_label_metadata("t"), [](const std::vector<int64_t>&, size_t) { return 10.0; });
+    write_binary(path_c, make_single_label_metadata("e"), [](const std::vector<int64_t>&, size_t) { return 20.0; });
 
     auto cond = BinaryFile::open_file(path_a, 'r');
     auto then_v = BinaryFile::open_file(path_b, 'r');
@@ -2263,7 +2262,7 @@ TEST_F(ExpressionFixture, IfElseDimensionsFollowConditionAndDatetimeFollowsThen)
     // from the then operand, not the condition.
     auto md_cond = BinaryMetadata::from_element(
         Element()
-            .set("version", "1")
+            .set("version", "2")
             .set("initial_datetime", "2030-01-01T00:00:00")
             .set("unit", "flag")
             .set("dimensions", {"scenario"})
@@ -2272,18 +2271,18 @@ TEST_F(ExpressionFixture, IfElseDimensionsFollowConditionAndDatetimeFollowsThen)
     );
     auto md_branch = BinaryMetadata::from_element(
         Element()
-            .set("version", "1")
+            .set("version", "2")
             .set("initial_datetime", "2025-01-01T00:00:00")
             .set("unit", "MW")
             .set("dimensions", {"row"})
             .set("dimension_sizes", {3})
             .set("labels", {"val1", "val2"})
     );
-    write_qvr(path_a, md_cond, [](const std::vector<int64_t>& dims, size_t /*k*/) {
+    write_binary(path_a, md_cond, [](const std::vector<int64_t>& dims, size_t /*k*/) {
         return (dims[0] == 1) ? 1.0 : 0.0;
     });
-    write_qvr(path_b, md_branch, [](const std::vector<int64_t>&, size_t) { return 10.0; });
-    write_qvr(path_c, md_branch, [](const std::vector<int64_t>&, size_t) { return 20.0; });
+    write_binary(path_b, md_branch, [](const std::vector<int64_t>&, size_t) { return 10.0; });
+    write_binary(path_c, md_branch, [](const std::vector<int64_t>&, size_t) { return 20.0; });
 
     auto cond = BinaryFile::open_file(path_a, 'r');
     auto then_v = BinaryFile::open_file(path_b, 'r');
@@ -2315,16 +2314,16 @@ TEST_F(ExpressionFixture, IfElseUnitMismatchThenElseThrows) {
     auto md_t = make_simple_metadata();  // unit "MW"
     auto md_f = BinaryMetadata::from_element(
         Element()
-            .set("version", "1")
+            .set("version", "2")
             .set("initial_datetime", "2025-01-01T00:00:00")
             .set("unit", "kWh")
             .set("dimensions", {"row", "col"})
             .set("dimension_sizes", {3, 2})
             .set("labels", {"val1", "val2"})
     );
-    write_qvr(path_a, md_t, [](const std::vector<int64_t>&, size_t) { return 1.0; });
-    write_qvr(path_b, md_t, [](const std::vector<int64_t>&, size_t) { return 2.0; });
-    write_qvr(path_c, md_f, [](const std::vector<int64_t>&, size_t) { return 3.0; });
+    write_binary(path_a, md_t, [](const std::vector<int64_t>&, size_t) { return 1.0; });
+    write_binary(path_b, md_t, [](const std::vector<int64_t>&, size_t) { return 2.0; });
+    write_binary(path_c, md_f, [](const std::vector<int64_t>&, size_t) { return 3.0; });
 
     auto cond = BinaryFile::open_file(path_a, 'r');
     auto then_v = BinaryFile::open_file(path_b, 'r');
@@ -2336,7 +2335,7 @@ TEST_F(ExpressionFixture, IfElseConditionUnitIgnored) {
     // cond has a different unit than then/else; should succeed.
     auto md_cond = BinaryMetadata::from_element(
         Element()
-            .set("version", "1")
+            .set("version", "2")
             .set("initial_datetime", "2025-01-01T00:00:00")
             .set("unit", "flag")
             .set("dimensions", {"row", "col"})
@@ -2344,9 +2343,9 @@ TEST_F(ExpressionFixture, IfElseConditionUnitIgnored) {
             .set("labels", {"val1", "val2"})
     );
     auto md_branch = make_simple_metadata();  // "MW"
-    write_qvr(path_a, md_cond, [](const std::vector<int64_t>&, size_t) { return 1.0; });
-    write_qvr(path_b, md_branch, [](const std::vector<int64_t>&, size_t) { return 10.0; });
-    write_qvr(path_c, md_branch, [](const std::vector<int64_t>&, size_t) { return 20.0; });
+    write_binary(path_a, md_cond, [](const std::vector<int64_t>&, size_t) { return 1.0; });
+    write_binary(path_b, md_branch, [](const std::vector<int64_t>&, size_t) { return 10.0; });
+    write_binary(path_c, md_branch, [](const std::vector<int64_t>&, size_t) { return 20.0; });
 
     auto cond = BinaryFile::open_file(path_a, 'r');
     auto then_v = BinaryFile::open_file(path_b, 'r');
@@ -2366,16 +2365,16 @@ TEST_F(ExpressionFixture, IfElseShapeMismatchThrows) {
     auto md_t = make_simple_metadata();  // 3x2
     auto md_f = BinaryMetadata::from_element(
         Element()
-            .set("version", "1")
+            .set("version", "2")
             .set("initial_datetime", "2025-01-01T00:00:00")
             .set("unit", "MW")
             .set("dimensions", {"row", "col"})
             .set("dimension_sizes", {4, 2})  // size 4 vs 3
             .set("labels", {"val1", "val2"})
     );
-    write_qvr(path_a, md_t, [](const std::vector<int64_t>&, size_t) { return 1.0; });
-    write_qvr(path_b, md_t, [](const std::vector<int64_t>&, size_t) { return 2.0; });
-    write_qvr(path_c, md_f, [](const std::vector<int64_t>&, size_t) { return 3.0; });
+    write_binary(path_a, md_t, [](const std::vector<int64_t>&, size_t) { return 1.0; });
+    write_binary(path_b, md_t, [](const std::vector<int64_t>&, size_t) { return 2.0; });
+    write_binary(path_c, md_f, [](const std::vector<int64_t>&, size_t) { return 3.0; });
 
     auto cond = BinaryFile::open_file(path_a, 'r');
     auto then_v = BinaryFile::open_file(path_b, 'r');
@@ -2386,9 +2385,9 @@ TEST_F(ExpressionFixture, IfElseShapeMismatchThrows) {
 TEST_F(ExpressionFixture, IfElseChainsWithBinary) {
     // Verify ifelse composes with binary ops: 2 * ifelse(cond, a, b) + 1
     auto md = make_simple_metadata();
-    write_qvr(path_a, md, [](const std::vector<int64_t>& dims, size_t /*k*/) { return (dims[0] == 1) ? 1.0 : 0.0; });
-    write_qvr(path_b, md, [](const std::vector<int64_t>&, size_t) { return 10.0; });
-    write_qvr(path_c, md, [](const std::vector<int64_t>&, size_t) { return 20.0; });
+    write_binary(path_a, md, [](const std::vector<int64_t>& dims, size_t /*k*/) { return (dims[0] == 1) ? 1.0 : 0.0; });
+    write_binary(path_b, md, [](const std::vector<int64_t>&, size_t) { return 10.0; });
+    write_binary(path_c, md, [](const std::vector<int64_t>&, size_t) { return 20.0; });
 
     auto cond = BinaryFile::open_file(path_a, 'r');
     auto then_v = BinaryFile::open_file(path_b, 'r');
@@ -2410,7 +2409,7 @@ TEST_F(ExpressionFixture, IfElseChainsWithBinary) {
 
 TEST_F(ExpressionFixture, SelectAgentsSubset) {
     auto md = make_simple_metadata();
-    write_qvr(path_a, md, [](const std::vector<int64_t>& dims, size_t k) {
+    write_binary(path_a, md, [](const std::vector<int64_t>& dims, size_t k) {
         return static_cast<double>(dims[0] * 10 + dims[1] + static_cast<int64_t>(k));
     });
     auto a = BinaryFile::open_file(path_a, 'r');
@@ -2434,7 +2433,7 @@ TEST_F(ExpressionFixture, SelectAgentsSubset) {
 
 TEST_F(ExpressionFixture, SelectAgentsReorder) {
     auto md = make_simple_metadata();
-    write_qvr(path_a, md, [](const std::vector<int64_t>& dims, size_t k) {
+    write_binary(path_a, md, [](const std::vector<int64_t>& dims, size_t k) {
         return static_cast<double>(dims[0] * 10 + dims[1] + static_cast<int64_t>(k));
     });
     auto a = BinaryFile::open_file(path_a, 'r');
@@ -2454,7 +2453,7 @@ TEST_F(ExpressionFixture, SelectAgentsReorder) {
 
 TEST_F(ExpressionFixture, SelectAgentsDuplicateThrows) {
     auto md = make_simple_metadata();
-    write_qvr(path_a, md, [](const std::vector<int64_t>&, size_t k) { return static_cast<double>(k); });
+    write_binary(path_a, md, [](const std::vector<int64_t>&, size_t k) { return static_cast<double>(k); });
     auto a = BinaryFile::open_file(path_a, 'r');
 
     // BinaryMetadata::validate requires unique labels, so duplicates are rejected at construction.
@@ -2463,15 +2462,15 @@ TEST_F(ExpressionFixture, SelectAgentsDuplicateThrows) {
 
 TEST_F(ExpressionFixture, SelectAgentsMissingThrows) {
     auto md = make_simple_metadata();
-    write_qvr(path_a, md, [](const std::vector<int64_t>&, size_t) { return 1.0; });
+    write_binary(path_a, md, [](const std::vector<int64_t>&, size_t) { return 1.0; });
     auto a = BinaryFile::open_file(path_a, 'r');
     EXPECT_THROW(Expression(a).select_agents({"nope"}), std::runtime_error);
 }
 
 TEST_F(ExpressionFixture, SelectAgentsAfterBinary) {
     auto md = make_simple_metadata();
-    write_qvr(path_a, md, [](const std::vector<int64_t>&, size_t k) { return 10.0 + static_cast<double>(k); });
-    write_qvr(path_b, md, [](const std::vector<int64_t>&, size_t k) { return 20.0 + static_cast<double>(k); });
+    write_binary(path_a, md, [](const std::vector<int64_t>&, size_t k) { return 10.0 + static_cast<double>(k); });
+    write_binary(path_b, md, [](const std::vector<int64_t>&, size_t k) { return 20.0 + static_cast<double>(k); });
     auto a = BinaryFile::open_file(path_a, 'r');
     auto b = BinaryFile::open_file(path_b, 'r');
     auto sum = Expression(a) + Expression(b);
@@ -2491,7 +2490,7 @@ TEST_F(ExpressionFixture, SelectAgentsAfterBinary) {
 
 TEST_F(ExpressionFixture, RenameAgentsPartial) {
     auto md = make_simple_metadata();
-    write_qvr(path_a, md, [](const std::vector<int64_t>& dims, size_t k) {
+    write_binary(path_a, md, [](const std::vector<int64_t>& dims, size_t k) {
         return static_cast<double>(dims[0] * 10 + dims[1] + static_cast<int64_t>(k));
     });
     auto a = BinaryFile::open_file(path_a, 'r');
@@ -2513,7 +2512,7 @@ TEST_F(ExpressionFixture, RenameAgentsPartial) {
 
 TEST_F(ExpressionFixture, RenameAgentsAll) {
     auto md = make_simple_metadata();
-    write_qvr(path_a, md, [](const std::vector<int64_t>&, size_t) { return 1.0; });
+    write_binary(path_a, md, [](const std::vector<int64_t>&, size_t) { return 1.0; });
     auto a = BinaryFile::open_file(path_a, 'r');
     auto out = Expression(a).rename_agents({{"val1", "alpha"}, {"val2", "beta"}});
 
@@ -2525,14 +2524,14 @@ TEST_F(ExpressionFixture, RenameAgentsAll) {
 
 TEST_F(ExpressionFixture, RenameAgentsMissingThrows) {
     auto md = make_simple_metadata();
-    write_qvr(path_a, md, [](const std::vector<int64_t>&, size_t) { return 1.0; });
+    write_binary(path_a, md, [](const std::vector<int64_t>&, size_t) { return 1.0; });
     auto a = BinaryFile::open_file(path_a, 'r');
     EXPECT_THROW(Expression(a).rename_agents({{"nope", "x"}}), std::runtime_error);
 }
 
 TEST_F(ExpressionFixture, RenameAgentsCollisionThrows) {
     auto md = make_simple_metadata();
-    write_qvr(path_a, md, [](const std::vector<int64_t>&, size_t) { return 1.0; });
+    write_binary(path_a, md, [](const std::vector<int64_t>&, size_t) { return 1.0; });
     auto a = BinaryFile::open_file(path_a, 'r');
     // Rename val1 -> val2 leaves output labels = {"val2", "val2"} which validate() rejects.
     EXPECT_THROW(Expression(a).rename_agents({{"val1", "val2"}}), std::runtime_error);
@@ -2540,14 +2539,14 @@ TEST_F(ExpressionFixture, RenameAgentsCollisionThrows) {
 
 TEST_F(ExpressionFixture, RenameAgentsDuplicateKeyThrows) {
     auto md = make_simple_metadata();
-    write_qvr(path_a, md, [](const std::vector<int64_t>&, size_t) { return 1.0; });
+    write_binary(path_a, md, [](const std::vector<int64_t>&, size_t) { return 1.0; });
     auto a = BinaryFile::open_file(path_a, 'r');
     EXPECT_THROW(Expression(a).rename_agents({{"val1", "alpha"}, {"val1", "beta"}}), std::runtime_error);
 }
 
 TEST_F(ExpressionFixture, ChainSelectThenRename) {
     auto md = make_simple_metadata();
-    write_qvr(path_a, md, [](const std::vector<int64_t>& dims, size_t k) {
+    write_binary(path_a, md, [](const std::vector<int64_t>& dims, size_t k) {
         return static_cast<double>(dims[0] * 10 + dims[1] + static_cast<int64_t>(k));
     });
     auto a = BinaryFile::open_file(path_a, 'r');
@@ -2566,7 +2565,7 @@ TEST_F(ExpressionFixture, ChainSelectThenRename) {
 
 TEST_F(ExpressionFixture, RenameAgentsSaveProducesReadableFile) {
     auto md = make_simple_metadata();
-    write_qvr(path_a, md, [](const std::vector<int64_t>&, size_t) { return 7.0; });
+    write_binary(path_a, md, [](const std::vector<int64_t>&, size_t) { return 7.0; });
     auto a = BinaryFile::open_file(path_a, 'r');
     Expression(a).rename_agents({{"val1", "alpha"}}).save(path_out);
 
@@ -2583,10 +2582,10 @@ TEST_F(ExpressionFixture, RenameAgentsSaveProducesReadableFile) {
 
 TEST_F(ExpressionFixture, ComparisonAllOpsTwoFiles) {
     auto md = make_simple_metadata();
-    write_qvr(path_a, md, [](const std::vector<int64_t>& dims, size_t k) {
+    write_binary(path_a, md, [](const std::vector<int64_t>& dims, size_t k) {
         return static_cast<double>(dims[0] * 10 + dims[1] + static_cast<int64_t>(k));
     });
-    write_qvr(path_b, md, [](const std::vector<int64_t>& dims, size_t k) {
+    write_binary(path_b, md, [](const std::vector<int64_t>& dims, size_t k) {
         return static_cast<double>(dims[1] * 10 + dims[0] + static_cast<int64_t>(k));
     });
     auto va = read_all_cells(path_a);
@@ -2615,7 +2614,7 @@ TEST_F(ExpressionFixture, ComparisonAllOpsTwoFiles) {
             EXPECT_DOUBLE_EQ(vo[i], c.ref(va[i], vb[i]) ? 1.0 : 0.0) << " at index " << i;
         }
         // Clear only the output between ops; inputs stay written (readers above still hold them).
-        for (auto ext : {".qvr", ".toml"}) {
+        for (auto ext : {".parquet", ".toml"}) {
             auto full = path_out + ext;
             if (fs::exists(full)) {
                 fs::remove(full);
@@ -2626,7 +2625,7 @@ TEST_F(ExpressionFixture, ComparisonAllOpsTwoFiles) {
 
 TEST_F(ExpressionFixture, ComparisonScalarBothSides) {
     auto md = make_simple_metadata();
-    write_qvr(path_a, md, [](const std::vector<int64_t>& dims, size_t k) {
+    write_binary(path_a, md, [](const std::vector<int64_t>& dims, size_t k) {
         return static_cast<double>(dims[0] * 100 + dims[1] * 10 + static_cast<int64_t>(k));
     });
     auto va = read_all_cells(path_a);
@@ -2641,7 +2640,7 @@ TEST_F(ExpressionFixture, ComparisonScalarBothSides) {
         }
     }
     cleanup();
-    write_qvr(path_a, md, [](const std::vector<int64_t>& dims, size_t k) {
+    write_binary(path_a, md, [](const std::vector<int64_t>& dims, size_t k) {
         return static_cast<double>(dims[0] * 100 + dims[1] * 10 + static_cast<int64_t>(k));
     });
     {
@@ -2660,7 +2659,7 @@ TEST_F(ExpressionFixture, ComparisonPropagatesNaN) {
     auto md = make_simple_metadata();
     const double nan_v = std::numeric_limits<double>::quiet_NaN();
     // NaN at (1,1), finite elsewhere
-    write_qvr(path_a, md, [&](const std::vector<int64_t>& dims, size_t /*k*/) {
+    write_binary(path_a, md, [&](const std::vector<int64_t>& dims, size_t /*k*/) {
         return (dims[0] == 1 && dims[1] == 1) ? nan_v : 5.0;
     });
     auto a = BinaryFile::open_file(path_a, 'r');
@@ -2679,11 +2678,11 @@ TEST_F(ExpressionFixture, ComparisonPropagatesNaN) {
 
 TEST_F(ExpressionFixture, ComparisonDrivesIfElse) {
     auto md = make_simple_metadata();
-    write_qvr(path_a, md, [](const std::vector<int64_t>& dims, size_t /*k*/) {
+    write_binary(path_a, md, [](const std::vector<int64_t>& dims, size_t /*k*/) {
         return static_cast<double>(dims[0]);  // 1, 2, 3 across rows
     });
-    write_qvr(path_b, md, [](const std::vector<int64_t>&, size_t) { return 100.0; });   // then
-    write_qvr(path_c, md, [](const std::vector<int64_t>&, size_t) { return -100.0; });  // else
+    write_binary(path_b, md, [](const std::vector<int64_t>&, size_t) { return 100.0; });   // then
+    write_binary(path_c, md, [](const std::vector<int64_t>&, size_t) { return -100.0; });  // else
 
     auto a = BinaryFile::open_file(path_a, 'r');
     auto then_v = BinaryFile::open_file(path_b, 'r');
@@ -2702,7 +2701,7 @@ TEST_F(ExpressionFixture, ComparisonDrivesIfElse) {
 TEST_F(ExpressionFixture, ComparisonUnitMismatchThrows) {
     auto md_a = BinaryMetadata::from_element(
         Element()
-            .set("version", "1")
+            .set("version", "2")
             .set("initial_datetime", "2025-01-01T00:00:00")
             .set("unit", "MW")
             .set("dimensions", {"row"})
@@ -2711,15 +2710,15 @@ TEST_F(ExpressionFixture, ComparisonUnitMismatchThrows) {
     );
     auto md_b = BinaryMetadata::from_element(
         Element()
-            .set("version", "1")
+            .set("version", "2")
             .set("initial_datetime", "2025-01-01T00:00:00")
             .set("unit", "GWh")
             .set("dimensions", {"row"})
             .set("dimension_sizes", {2})
             .set("labels", {"v"})
     );
-    write_qvr(path_a, md_a, [](const std::vector<int64_t>&, size_t) { return 1.0; });
-    write_qvr(path_b, md_b, [](const std::vector<int64_t>&, size_t) { return 1.0; });
+    write_binary(path_a, md_a, [](const std::vector<int64_t>&, size_t) { return 1.0; });
+    write_binary(path_b, md_b, [](const std::vector<int64_t>&, size_t) { return 1.0; });
     auto a = BinaryFile::open_file(path_a, 'r');
     auto b = BinaryFile::open_file(path_b, 'r');
     EXPECT_THROW({ auto e = (Expression(a) == Expression(b)); }, std::runtime_error);
@@ -2733,8 +2732,10 @@ TEST_F(ExpressionFixture, LogicalAndOrTruthiness) {
     auto md = make_simple_metadata();
     // a is 0 on row 2, nonzero elsewhere; b is 0 on col 1, nonzero elsewhere. Distinct nonzero
     // values exercise "nonzero is true", not just literal 1.0.
-    write_qvr(path_a, md, [](const std::vector<int64_t>& dims, size_t /*k*/) { return (dims[0] == 2) ? 0.0 : 3.0; });
-    write_qvr(path_b, md, [](const std::vector<int64_t>& dims, size_t /*k*/) { return (dims[1] == 1) ? 0.0 : -2.0; });
+    write_binary(path_a, md, [](const std::vector<int64_t>& dims, size_t /*k*/) { return (dims[0] == 2) ? 0.0 : 3.0; });
+    write_binary(path_b, md, [](const std::vector<int64_t>& dims, size_t /*k*/) {
+        return (dims[1] == 1) ? 0.0 : -2.0;
+    });
     auto va = read_all_cells(path_a);
     auto vb = read_all_cells(path_b);
 
@@ -2748,7 +2749,7 @@ TEST_F(ExpressionFixture, LogicalAndOrTruthiness) {
             EXPECT_DOUBLE_EQ(vo[i], (va[i] != 0.0 && vb[i] != 0.0) ? 1.0 : 0.0) << " at index " << i;
         }
     }
-    for (auto ext : {".qvr", ".toml"}) {
+    for (auto ext : {".parquet", ".toml"}) {
         auto f = path_out + ext;
         if (fs::exists(f)) {
             fs::remove(f);
@@ -2768,7 +2769,7 @@ TEST_F(ExpressionFixture, LogicalAndOrTruthiness) {
 
 TEST_F(ExpressionFixture, LogicalNotInverts) {
     auto md = make_simple_metadata();
-    write_qvr(path_a, md, [](const std::vector<int64_t>& dims, size_t /*k*/) { return (dims[0] == 1) ? 5.0 : 0.0; });
+    write_binary(path_a, md, [](const std::vector<int64_t>& dims, size_t /*k*/) { return (dims[0] == 1) ? 5.0 : 0.0; });
     auto a = BinaryFile::open_file(path_a, 'r');
     (!Expression(a)).save(path_out);
     auto va = read_all_cells(path_a);
@@ -2782,10 +2783,10 @@ TEST_F(ExpressionFixture, LogicalNotInverts) {
 TEST_F(ExpressionFixture, LogicalPropagatesNaN) {
     auto md = make_simple_metadata();
     const double nan_v = std::numeric_limits<double>::quiet_NaN();
-    write_qvr(path_a, md, [&](const std::vector<int64_t>& dims, size_t /*k*/) {
+    write_binary(path_a, md, [&](const std::vector<int64_t>& dims, size_t /*k*/) {
         return (dims[0] == 1 && dims[1] == 1) ? nan_v : 1.0;
     });
-    write_qvr(path_b, md, [](const std::vector<int64_t>&, size_t) { return 1.0; });
+    write_binary(path_b, md, [](const std::vector<int64_t>&, size_t) { return 1.0; });
     auto a = BinaryFile::open_file(path_a, 'r');
     auto b = BinaryFile::open_file(path_b, 'r');
     (Expression(a) && Expression(b)).save(path_out);
@@ -2807,17 +2808,17 @@ TEST_F(ExpressionFixture, LogicalIsUnitlessAcrossUnits) {
     auto md_mw = make_simple_metadata();  // unit MW
     auto md_gwh = BinaryMetadata::from_element(
         Element()
-            .set("version", "1")
+            .set("version", "2")
             .set("initial_datetime", "2025-01-01T00:00:00")
             .set("unit", "GWh")
             .set("dimensions", {"row", "col"})
             .set("dimension_sizes", {3, 2})
             .set("labels", {"val1", "val2"})
     );
-    write_qvr(path_a, md_mw, [](const std::vector<int64_t>& dims, size_t /*k*/) {
+    write_binary(path_a, md_mw, [](const std::vector<int64_t>& dims, size_t /*k*/) {
         return static_cast<double>(dims[0]);
     });
-    write_qvr(path_b, md_gwh, [](const std::vector<int64_t>& dims, size_t /*k*/) {
+    write_binary(path_b, md_gwh, [](const std::vector<int64_t>& dims, size_t /*k*/) {
         return static_cast<double>(dims[1]);
     });
     auto a = BinaryFile::open_file(path_a, 'r');
@@ -2826,16 +2827,16 @@ TEST_F(ExpressionFixture, LogicalIsUnitlessAcrossUnits) {
     Expression e = (Expression(a) > 1.0) && (Expression(b) > 0.0);
     EXPECT_EQ(e.get_metadata().unit, "");
     e.save(path_out);  // also exercises materialization
-    EXPECT_TRUE(fs::exists(path_out + ".qvr"));
+    EXPECT_TRUE(fs::exists(path_out + ".parquet"));
 }
 
 TEST_F(ExpressionFixture, LogicalDrivesIfElse) {
     auto md = make_simple_metadata();
-    write_qvr(path_a, md, [](const std::vector<int64_t>& dims, size_t /*k*/) {
+    write_binary(path_a, md, [](const std::vector<int64_t>& dims, size_t /*k*/) {
         return static_cast<double>(dims[0]);  // 1, 2, 3 across rows
     });
-    write_qvr(path_b, md, [](const std::vector<int64_t>&, size_t) { return 100.0; });
-    write_qvr(path_c, md, [](const std::vector<int64_t>&, size_t) { return -100.0; });
+    write_binary(path_b, md, [](const std::vector<int64_t>&, size_t) { return 100.0; });
+    write_binary(path_c, md, [](const std::vector<int64_t>&, size_t) { return -100.0; });
     auto a = BinaryFile::open_file(path_a, 'r');
     auto then_v = BinaryFile::open_file(path_b, 'r');
     auto else_v = BinaryFile::open_file(path_c, 'r');
@@ -2851,10 +2852,10 @@ TEST_F(ExpressionFixture, LogicalDrivesIfElse) {
 
 TEST_F(ExpressionFixture, FileOperandsNeedNoWrapper) {
     auto md = make_simple_metadata();
-    write_qvr(path_a, md, [](const std::vector<int64_t>& dims, size_t k) {
+    write_binary(path_a, md, [](const std::vector<int64_t>& dims, size_t k) {
         return static_cast<double>(dims[0] + dims[1] - 2) + 0.5 * static_cast<double>(k);
     });
-    write_qvr(path_b, md, [](const std::vector<int64_t>& dims, size_t k) {
+    write_binary(path_b, md, [](const std::vector<int64_t>& dims, size_t k) {
         return static_cast<double>(100 + dims[0] * 10 + dims[1]) + static_cast<double>(k);
     });
     auto a = BinaryFile::open_file(path_a, 'r');
@@ -2907,11 +2908,11 @@ TEST_F(ExpressionFixture, AbstractExpressionShape) {
 
 TEST_F(ExpressionFixture, FileMethodsNeedNoWrapper) {
     auto md = make_simple_metadata();
-    write_qvr(path_a, md, [](const std::vector<int64_t>& dims, size_t k) {
+    write_binary(path_a, md, [](const std::vector<int64_t>& dims, size_t k) {
         return static_cast<double>(dims[0] + dims[1] - 2) + 0.5 * static_cast<double>(k);
     });
     // val1 equals a's val1; val2 never does.
-    write_qvr(path_b, md, [](const std::vector<int64_t>& dims, size_t k) {
+    write_binary(path_b, md, [](const std::vector<int64_t>& dims, size_t k) {
         return k == 0 ? static_cast<double>(dims[0] + dims[1] - 2) : static_cast<double>(100 + dims[0] * 10 + dims[1]);
     });
     auto a = BinaryFile::open_file(path_a, 'r');
@@ -2961,7 +2962,7 @@ TEST_F(ExpressionFixture, FileMethodsNeedNoWrapper) {
 }
 
 TEST_F(ExpressionFixture, FileStaysOpenAndReadableAfterSave) {
-    write_qvr(path_a, make_simple_metadata(), [](const std::vector<int64_t>& dims, size_t k) {
+    write_binary(path_a, make_simple_metadata(), [](const std::vector<int64_t>& dims, size_t k) {
         return static_cast<double>(dims[0] * 10 + dims[1]) + static_cast<double>(k);
     });
     auto source = read_all_cells(path_a);
@@ -2994,7 +2995,7 @@ TEST_F(ExpressionFixture, FileStaysOpenAndReadableAfterSave) {
 }
 
 TEST_F(ExpressionFixture, FailedSaveLeavesFileOpen) {
-    write_qvr(path_a, make_simple_metadata(), [](const std::vector<int64_t>& dims, size_t k) {
+    write_binary(path_a, make_simple_metadata(), [](const std::vector<int64_t>& dims, size_t k) {
         return static_cast<double>(dims[0] * 10 + dims[1]) + static_cast<double>(k);
     });
     auto a = BinaryFile::open_file(path_a, 'r');
@@ -3009,7 +3010,7 @@ TEST_F(ExpressionFixture, FailedSaveLeavesFileOpen) {
 }
 
 TEST_F(ExpressionFixture, ExpressionOutlivesItsFile) {
-    write_qvr(path_a, make_simple_metadata(), [](const std::vector<int64_t>& dims, size_t k) {
+    write_binary(path_a, make_simple_metadata(), [](const std::vector<int64_t>& dims, size_t k) {
         return static_cast<double>(dims[0] * 10 + dims[1]) + static_cast<double>(k);
     });
     Expression e = [&] {
@@ -3027,7 +3028,7 @@ TEST_F(ExpressionFixture, ExpressionOutlivesItsFile) {
 }
 
 TEST_F(ExpressionFixture, UnopenedFileIsAnOperand) {
-    write_qvr(path_a, make_simple_metadata(), [](const std::vector<int64_t>& dims, size_t k) {
+    write_binary(path_a, make_simple_metadata(), [](const std::vector<int64_t>& dims, size_t k) {
         return static_cast<double>(dims[0] * 10 + dims[1]) + static_cast<double>(k);
     });
     BinaryFile f(path_a);
@@ -3044,7 +3045,7 @@ TEST_F(ExpressionFixture, UnopenedFileIsAnOperand) {
 }
 
 TEST_F(ExpressionFixture, GetMetadataReturnsHandleOrNodeMetadata) {
-    write_qvr(path_a, make_simple_metadata(), [](const std::vector<int64_t>&, size_t) { return 1.0; });
+    write_binary(path_a, make_simple_metadata(), [](const std::vector<int64_t>&, size_t) { return 1.0; });
     const std::vector<std::string> labels{"val1", "val2"};
 
     BinaryFile f(path_a);
@@ -3064,8 +3065,8 @@ TEST_F(ExpressionFixture, GetMetadataReturnsHandleOrNodeMetadata) {
 
 TEST_F(ExpressionFixture, NodeCalledOncePerOperandLeftToRight) {
     auto md = make_simple_metadata();
-    write_qvr(path_a, md, [](const std::vector<int64_t>&, size_t) { return 1.0; });
-    write_qvr(path_b, md, [](const std::vector<int64_t>&, size_t) { return 2.0; });
+    write_binary(path_a, md, [](const std::vector<int64_t>&, size_t) { return 1.0; });
+    write_binary(path_b, md, [](const std::vector<int64_t>&, size_t) { return 2.0; });
     auto a = BinaryFile::open_file(path_a, 'r');
     auto b = BinaryFile::open_file(path_b, 'r');
 

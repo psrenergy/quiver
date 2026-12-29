@@ -81,7 +81,7 @@ struct RunHandles {
 
     // The write half of the file sandbox: resolve_sandbox_path, then refuse a read-only database
     // and the database file or one of its journals. `written` are the suffixes the operation appends
-    // to `path` for the files it creates (".qvr"/".toml" for a binary file).
+    // to `path` for the files it creates (".parquet" for a binary file, ".csv"/".toml" for its text form).
     std::string resolve_write_path(
         const Database& db,
         const std::string& operation,

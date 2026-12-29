@@ -1,6 +1,7 @@
 #include "quiver/binary/binary_file.h"
 
 #include "binary_utils.h"
+#include "parquet_layout.h"
 #include "quiver/binary/dimension.h"
 
 #include <chrono>
@@ -8,7 +9,6 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
-#include <limits>
 #include <string>
 #include <unordered_set>
 
@@ -21,7 +21,9 @@ struct BinaryFile::Impl {
     std::string file_path;
     std::string registered_path;  // non-empty only for writers; used to unregister on destruction
     BinaryMetadata metadata;
+    parquet::Layout layout;         // where the records are; set by open()
     int64_t current_position = -1;  // tracked file position to skip redundant seeks
+    char last_operation = '\0';     // 'r' or 'w': a stream needs a seek between a write and a read
 
     Impl(std::unique_ptr<std::iostream> io, std::string file_path, BinaryMetadata metadata)
         : io(std::move(io)), file_path(std::move(file_path)), metadata(std::move(metadata)) {}
@@ -70,17 +72,13 @@ void BinaryFile::open(char mode, const std::optional<BinaryMetadata>& metadata) 
 
     switch (mode) {
     case 'r': {
-        // Validate file exists
-        if (!fs::exists(file_path + std::string(QVR_EXTENSION)) ||
-            !fs::exists(file_path + std::string(TOML_EXTENSION))) {
-            throw std::invalid_argument("File not found: " + file_path);
-        }
+        // The footer carries the metadata and says where the records are
+        auto footer = parquet::read_footer(file_path);
+        impl_->metadata = std::move(footer.metadata);
+        impl_->layout = std::move(footer.layout);
 
-        impl_->metadata = BinaryMetadata::from_toml_file(file_path);
-
-        // Open binary data file
         impl_->io =
-            std::make_unique<std::fstream>(file_path + std::string(QVR_EXTENSION), std::ios::in | std::ios::binary);
+            std::make_unique<std::fstream>(file_path + std::string(PARQUET_EXTENSION), std::ios::in | std::ios::binary);
         return;
     }
     case 'w': {
@@ -89,16 +87,15 @@ void BinaryFile::open(char mode, const std::optional<BinaryMetadata>& metadata) 
             throw std::invalid_argument("Metadata must be provided when opening a file in write mode.");
         }
 
-        // Write metadata to TOML file
-        std::ofstream toml_file(file_path + std::string(TOML_EXTENSION));
-        toml_file << metadata->to_toml();
-
+        // Write the whole file, every value null (NaN). It is valid from here on; write() only overwrites records.
+        impl_->layout = parquet::write_skeleton(file_path, metadata.value());
         impl_->metadata = metadata.value();
 
-        // Open binary data file
-        impl_->io =
-            std::make_unique<std::fstream>(file_path + std::string(QVR_EXTENSION), std::ios::out | std::ios::binary);
-        fill_file_with_nulls();  // can throw on disk-full
+        // Reopen without truncating, to overwrite records in place
+        impl_->io = std::make_unique<std::fstream>(
+            file_path + std::string(PARQUET_EXTENSION),
+            std::ios::in | std::ios::out | std::ios::binary
+        );
 
         write_registry.insert(canonical);
         impl_->registered_path = canonical;
@@ -171,24 +168,26 @@ void BinaryFile::write(const std::vector<double>& data, const std::unordered_map
 
 int64_t BinaryFile::calculate_file_position(const std::unordered_map<std::string, int64_t>& dims) const {
     const auto& metadata = impl_->metadata;
-    const auto& dimensions = metadata.dimensions;
-    int64_t position = 0;
-    for (size_t i = 0; i < dimensions.size(); ++i) {
-        int64_t stride = 1;
-        for (size_t j = i + 1; j < dimensions.size(); ++j) {
-            stride *= dimensions[j].size;
-        }
-        position += (dims.at(dimensions[i].name) - 1) * stride;
+    const auto& layout = impl_->layout;
+
+    // Row-major index of the cell
+    int64_t cell = 0;
+    for (const auto& dim : metadata.dimensions) {
+        cell = cell * dim.size + (dims.at(dim.name) - 1);
     }
-    position *= static_cast<int64_t>(metadata.labels.size());
-    position *= static_cast<int64_t>(sizeof(double));
-    return position;
+
+    // A row group holds whole records, so the record is at a fixed stride inside its group's payload
+    const auto record_bytes = static_cast<int64_t>(metadata.labels.size() * sizeof(double));
+    return layout.payload_offsets[cell / layout.cells_per_group] + (cell % layout.cells_per_group) * record_bytes;
 }
 
 void BinaryFile::go_to_position(int64_t position, char mode) {
-    if (impl_->current_position == position) {
+    // A writer is one read/write stream: without a seek between the two directions a read returns bytes that
+    // were never in the file and the next write is lost, even at the position the last operation ended on.
+    if (impl_->current_position == position && impl_->last_operation == mode) {
         return;
     }
+    impl_->last_operation = mode;
     switch (mode) {
     case 'r':
         impl_->io->seekg(position);
@@ -274,37 +273,6 @@ void BinaryFile::validate_data_length(const std::vector<double>& data) {
             std::to_string(impl_->metadata.labels.size())
         );
     }
-}
-
-void BinaryFile::fill_file_with_nulls() {
-    const auto& metadata = impl_->metadata;
-
-    // Calculate total number of cells
-    int64_t total_cells = 1;
-    for (const auto& dim : metadata.dimensions) {
-        total_cells *= dim.size;
-    }
-
-    int64_t total_doubles = total_cells * static_cast<int64_t>(metadata.labels.size());
-
-    // Write NaN-filled buffer in chunks to avoid excessive memory usage
-    constexpr int64_t CHUNK_DOUBLES = 1024 * 1024;  // ~8 MB per chunk
-    std::vector<double> buffer(
-        static_cast<size_t>(std::min(total_doubles, CHUNK_DOUBLES)),
-        std::numeric_limits<double>::quiet_NaN()
-    );
-
-    impl_->io->seekp(0);
-    impl_->current_position = 0;
-    int64_t remaining = total_doubles;
-    while (remaining > 0) {
-        int64_t count = std::min(remaining, static_cast<int64_t>(buffer.size()));
-        auto bytes = count * static_cast<int64_t>(sizeof(double));
-        impl_->io->write(reinterpret_cast<const char*>(buffer.data()), bytes);
-        impl_->current_position += bytes;
-        remaining -= count;
-    }
-    impl_->io->flush();
 }
 
 const BinaryMetadata& BinaryFile::get_metadata() const {

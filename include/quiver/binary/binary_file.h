@@ -57,7 +57,6 @@ private:
     // File traversal
     int64_t calculate_file_position(const std::unordered_map<std::string, int64_t>& dims) const;
     void go_to_position(int64_t position, char mode);
-    void fill_file_with_nulls();
 
     // Validations
     void validate_file_is_open() const;

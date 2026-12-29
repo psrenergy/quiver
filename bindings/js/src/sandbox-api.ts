@@ -990,7 +990,15 @@ db:delete_element("Collection", item2)
 
 ## Binary & expression subsystems
 
-Dense N-dimensional \`float64\` arrays (\`.qvr\` + \`.toml\` sidecar) plus lazy arithmetic over them.
+Dense N-dimensional \`float64\` arrays plus lazy arithmetic over them. A binary file is one Parquet
+file, \`<path>.parquet\`: one row per cell and label, with an \`int32\` column per dimension (1-based),
+\`label\` and \`value\`, and the metadata in its footer (no sidecar). NaN is the null. A dimension
+cannot be named \`label\` or \`value\`, and dimension names must differ ignoring case. Only a file
+Quiver wrote opens: a Parquet file from another tool, or a Quiver file another tool re-saved, fails
+with \`Cannot open_file: '<path>.parquet' is not a Quiver binary file: <reason>\`, and a missing one
+with \`File not found: <path>.parquet\`. \`db:bin_to_csv(path)\` writes \`<path>.csv\` plus
+\`<path>.toml\` (the metadata), and \`db:csv_to_bin(path)\` reads that pair and writes
+\`<path>.parquet\`.
 File I/O is db-scoped (\`db:open_file\` / \`db:bin_to_csv\` / \`db:csv_to_bin\`); paths are extensionless
 base paths, sandboxed to the database directory (see Critical rules), and \`get_file_path()\` returns
 the resolved absolute path. The pure-metadata builders and expression constructors live under the
@@ -1039,7 +1047,7 @@ e = e:select_agents({"v2"}); e = e:rename_agents({v1 = "alpha"})
 e:save(out_path); e:get_metadata()                   -- save path is sandboxed like db:open_file
 \`\`\`
 
-**\`quiver.metadata{...}\` kwargs and defaults:** \`version\` defaults to \`"1"\`; \`initial_datetime\`
+**\`quiver.metadata{...}\` kwargs and defaults:** \`version\` defaults to \`"2"\` (the only accepted value); \`initial_datetime\`
 and \`unit\` default to \`""\`; \`labels\`, \`dimensions\`, \`dimension_sizes\`, \`time_dimensions\`, and
 \`frequencies\` default to empty arrays. Only these eight keys are accepted; an unknown key or a
 value of the wrong type throws.
