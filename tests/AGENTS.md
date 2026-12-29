@@ -101,6 +101,30 @@ C++ core and C API suites live here; binding suites live in each binding's `test
 - Binary subsystem: `test_binary_file.cpp`, `test_binary_metadata.cpp`,
   `test_binary_time_properties.cpp`, `test_csv_converter.cpp`, `test_iteration.cpp`
 - Expression subsystem: `test_expression.cpp`
+- Parquet files: `test_parquet_file.cpp` (`ParquetFileTest`). Besides round trips through
+  `ParquetFile` itself, several tests read the written file back with Arrow's generic reader
+  (`parquet::arrow::FileReader`, `read_with_arrow`) and check what another tool would see: column
+  names and types, timestamps, null counts, field metadata, footer keys, sort order, encodings,
+  page index and a CRC-verified V2 page. That is why `quiver_tests` links `quiver_parquet` (its
+  own static copy of Arrow; `quiver` exports none of it). The time-dimension tests pin the
+  `datetime` layout from both sides, `ParquetFile::read` and Arrow's reader, against row numbers
+  and timestamps the test computes itself with `std::chrono` (consecutive hours or days, since a
+  cell that does not exist is no row): months of hours across February, four nested time
+  dimensions, weeks, a plain dimension between two time dimensions (row order and the shortened
+  `sorting_columns`), plain dimensions before and after, a day dimension of 28 in months of 31.
+  `SeveralRowGroups` writes 2^20 + 1000
+  rows of one label, the smallest file with two row groups, and takes about 2 seconds in Debug;
+  `SeveralRowGroupsWithATimeDimension` does the same with 50 scenarios of 30 months of hours
+  (about 3 seconds).
+  `RefusesAFileThatDoesNotMatchItsMetadata` forges look-alikes through Arrow (`created_by`
+  `quiver 0.0.0` plus a `quiver` key; `store_schema()` is what makes Arrow write the key): the
+  unchanged forgery must open, so each refusal is owed to the one thing its case changes (bad
+  JSON, a fractional size, a renamed column, a string label column, a missing row, half a file;
+  and with time dimensions a row per combination instead of per existing cell, a missing row, a
+  nullable `datetime`, a renamed `datetime`; and one row under metadata that declares 2 million
+  hours, which must be refused within 2 seconds, i.e. before the time table is built: without
+  that order the open takes about 15 seconds in Debug).
+  pyarrow, DuckDB and polars were checked by hand, not by a suite.
 - `test_issues.cpp` - issue-numbered regression tests
 - `test_migrations.cpp` covers migration discovery (which subdirectories count), the migration
   error messages and the in-memory `validate_migrations` up-then-down round trip;

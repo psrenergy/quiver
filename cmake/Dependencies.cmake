@@ -121,6 +121,221 @@ function(quiver_fetch_openxlsx)
 endfunction()
 quiver_fetch_openxlsx()
 
+# Apache Arrow C++, for its parquet module only: quiver::ParquetFile (src/parquet/parquet_file.cpp).
+# Linked into `quiver` as the PRIVATE target `quiver_parquet`, and into quiver_tests, whose
+# ParquetFile tests read the files back through Arrow's own reader.
+#
+# Built by ExternalProject into ${CMAKE_BINARY_DIR}/arrow and consumed through imported static
+# libraries -- NOT FetchContent/add_subdirectory like everything else in this file. Arrow as a
+# subdirectory would share this project's namespaces: its bundled Boost and xsimd are declared
+# FetchContent ... OVERRIDE_FIND_PACKAGE (which redirects every later find_package(Boost) in this
+# build), it defines ~100 global targets and its own install() rules (the wheel build runs
+# `cmake --install`), and it sets CMAKE_BUILD_TYPE and compiler flags at directory scope. A separate
+# CMake process shares nothing; the price is that the toolchain is forwarded by hand, below.
+function(quiver_add_arrow)
+    include(ExternalProject)
+    include(ProcessorCount)
+    find_package(Threads REQUIRED)
+
+    set(arrow_version 27.0.0)
+    # Kept short on purpose, like the two directory names below: Arrow's bundled Boost unpacks files
+    # up to 200 characters below this one, and Windows stops at 260 unless long paths are enabled.
+    set(arrow_root "${CMAKE_BINARY_DIR}/arrow")
+
+    # One install tree per configuration, so a multi-config generator (Visual Studio on the Windows
+    # CI runners, Xcode in the Dart hook) never links a Debug quiver against Release Arrow: on MSVC
+    # the two use different CRTs and do not link.
+    get_property(multi_config GLOBAL PROPERTY GENERATOR_IS_MULTI_CONFIG)
+    if(multi_config)
+        set(configs ${CMAKE_CONFIGURATION_TYPES})
+        set(config "$<CONFIG>")
+    else()
+        # Arrow defaults an empty build type to Release; say so here, so the paths below agree.
+        set(config "${CMAKE_BUILD_TYPE}")
+        if(NOT config)
+            set(config Release)
+        endif()
+        set(configs ${config})
+    endif()
+    set(install_dir "${arrow_root}/${config}")
+
+    set(args
+        -DCMAKE_BUILD_TYPE=${config}
+        # With BINARY_DIR below, 24 characters off every path of the dependencies Arrow fetches.
+        -DFETCHCONTENT_BASE_DIR=${arrow_root}/d
+        -DCMAKE_INSTALL_PREFIX=${install_dir}
+        # Not GNUInstallDirs' lib64 (RHEL-family images, i.e. manylinux): the paths below say lib.
+        -DCMAKE_INSTALL_LIBDIR=lib
+        -DARROW_BUILD_STATIC=ON
+        -DARROW_BUILD_SHARED=OFF
+        # Linked into the shared libquiver.
+        -DARROW_POSITION_INDEPENDENT_CODE=ON
+        -DARROW_PARQUET=ON
+        # Every column is Zstandard-compressed: Snappy, the parquet module's default companion,
+        # stays out of the build.
+        -DARROW_WITH_ZSTD=ON
+        -DARROW_WITH_SNAPPY=OFF
+        # Never a system package: CI runners and wheel builders have none of them. Arrow downloads
+        # and builds what parquet needs (Thrift, Boost, zlib, zstd, simdjson, xsimd, uriparser) and merges
+        # the static ones into arrow_bundled_dependencies.
+        -DARROW_DEPENDENCY_SOURCE=BUNDLED
+        # No instruction set above the compiler's baseline, compiled in or dispatched at run time:
+        # the shipped natives must run on pre-AVX2 x86 (same rule as CSV_NO_SIMD above). The
+        # defaults are SSE4.2 at compile time and up to AVX-512 kernels chosen at run time.
+        -DARROW_SIMD_LEVEL=NONE
+        -DARROW_RUNTIME_SIMD_LEVEL=NONE
+        # Those two do not reach the bundled zstd, and it needs nothing: it compiles BMI2 in only
+        # under -mbmi2 or /arch:AVX2 and otherwise picks its BMI2 functions by CPUID (GCC, Clang).
+        # Disassembled on MSVC: the only instructions above SSE2 in zstd_static.lib are the
+        # Release auto-vectorizer's, each behind its own __isa_available check.
+        # On by default, and each one is another bundled library to download and build.
+        -DARROW_MIMALLOC=OFF
+        -DARROW_WITH_RE2=OFF
+        -DARROW_WITH_UTF8PROC=OFF
+        -DARROW_WITH_BACKTRACE=OFF
+        -DARROW_BUILD_TESTS=OFF
+        -DARROW_BUILD_UTILITIES=OFF
+        -DPARQUET_REQUIRE_ENCRYPTION=OFF
+        # Arrow picks up a ccache/sccache it finds on PATH; only the launcher forwarded below counts.
+        -DARROW_USE_CCACHE=OFF
+        -DARROW_USE_SCCACHE=OFF
+        # Presets the bundled uriparser's check_function_exists(reallocarray), so it uses its own
+        # overflow-checked fallback. glibc 2.26 to 2.28 (manylinux_2_28) links the function but
+        # declares it only under _GNU_SOURCE, which uriparser does not define, and GCC 14 makes
+        # the implicit declaration an error.
+        -DHAVE_REALLOCARRAY=OFF
+    )
+    if(WIN32)
+        # Arrow patches its bundled Boost with the first `patch` on PATH. On the GitHub runners,
+        # outside a bash step, that is Strawberry Perl's 2.5.9, which asserts on a patch file with
+        # LF line endings. Git for Windows ships one that works.
+        find_package(Git QUIET)
+        if(Git_FOUND)
+            get_filename_component(git_dir "${GIT_EXECUTABLE}" DIRECTORY)
+            find_program(QUIVER_GIT_PATCH patch
+                HINTS "${git_dir}/../usr/bin" "${git_dir}/../../usr/bin" NO_DEFAULT_PATH)
+            if(QUIVER_GIT_PATCH)
+                list(APPEND args "-DPATCH=${QUIVER_GIT_PATCH}")
+            endif()
+        endif()
+    endif()
+    # What a child CMake cannot see. CMAKE_<LANG>_FLAGS are deliberately not forwarded: the
+    # coverage job's --coverage would instrument all of Arrow.
+    if(NOT CMAKE_GENERATOR MATCHES "Visual Studio")
+        list(APPEND args -DCMAKE_C_COMPILER=${CMAKE_C_COMPILER} -DCMAKE_CXX_COMPILER=${CMAKE_CXX_COMPILER})
+    endif()
+    foreach(var CMAKE_C_COMPILER_LAUNCHER CMAKE_CXX_COMPILER_LAUNCHER CMAKE_MSVC_RUNTIME_LIBRARY
+                CMAKE_OSX_ARCHITECTURES CMAKE_OSX_SYSROOT)
+        if(${var})
+            list(APPEND args "-D${var}=${${var}}")
+        endif()
+    endforeach()
+
+    set(build_env)
+    set(generator)
+    if(CMAKE_SYSTEM_NAME STREQUAL "Darwin")
+        # Platform.cmake's deployment floor, repeated because that file is included after this one.
+        # Keep the two in step.
+        set(osx_target "${CMAKE_OSX_DEPLOYMENT_TARGET}")
+        if(NOT osx_target OR osx_target VERSION_LESS 13.3)
+            set(osx_target 13.3)
+        endif()
+        list(APPEND args -DCMAKE_OSX_DEPLOYMENT_TARGET=${osx_target})
+        # Arrow does not hand the deployment target to the dependencies it builds as external
+        # projects (zstd, zlib); the environment variable reaches them.
+        set(build_env ${CMAKE_COMMAND} -E env MACOSX_DEPLOYMENT_TARGET=${osx_target})
+        # A toolchain file is not forwarded here: the Dart hook's is an iOS toolchain driving a
+        # host macOS build, and it takes its PLATFORM from the command line, which Arrow's own
+        # external projects would not repeat. The compiler, architecture, sysroot and deployment
+        # target above describe a macOS build completely.
+        if(CMAKE_GENERATOR STREQUAL "Xcode")
+            # Arrow is not built with Xcode upstream; Makefiles ship with the same toolchain.
+            set(generator CMAKE_GENERATOR "Unix Makefiles")
+        endif()
+    elseif(CMAKE_TOOLCHAIN_FILE)
+        list(APPEND args "-DCMAKE_TOOLCHAIN_FILE=${CMAKE_TOOLCHAIN_FILE}")
+    endif()
+
+    if(WIN32)
+        set(names arrow_static parquet_static arrow_bundled_dependencies)
+    else()
+        set(names arrow parquet arrow_bundled_dependencies)
+    endif()
+    set(byproducts)
+    foreach(name ${names})
+        list(APPEND byproducts
+            "${install_dir}/lib/${CMAKE_STATIC_LIBRARY_PREFIX}${name}${CMAKE_STATIC_LIBRARY_SUFFIX}")
+    endforeach()
+
+    # An explicit job count: the default build command of a Makefile child is a serial make
+    # unless the parent is make -jN too, and the CI build step passes no -j.
+    ProcessorCount(jobs)
+    if(jobs EQUAL 0)
+        set(jobs 2)
+    endif()
+
+    ExternalProject_Add(arrow_ep
+        PREFIX "${arrow_root}"
+        BINARY_DIR "${arrow_root}/b"
+        URL "https://github.com/apache/arrow/releases/download/apache-arrow-${arrow_version}/apache-arrow-${arrow_version}.tar.gz"
+            "https://archive.apache.org/dist/arrow/arrow-${arrow_version}/apache-arrow-${arrow_version}.tar.gz"
+        URL_HASH SHA256=ba2fa116c48f99f16566729bdf9f97da38b639916ba1c6988abbb51915f4f33e
+        DOWNLOAD_EXTRACT_TIMESTAMP FALSE
+        SOURCE_SUBDIR cpp
+        ${generator}
+        CMAKE_ARGS ${args}
+        BUILD_COMMAND ${build_env} ${CMAKE_COMMAND} --build <BINARY_DIR> --config ${config} --parallel ${jobs}
+        BUILD_BYPRODUCTS ${byproducts}
+        # Arrow's own output is ~1000 lines of compile progress; keep it for a failure.
+        LOG_CONFIGURE TRUE
+        LOG_BUILD TRUE
+        LOG_INSTALL TRUE
+        LOG_OUTPUT_ON_FAILURE TRUE
+    )
+
+    # parquet first, the bundled dependencies last: a static link resolves left to right.
+    set(imported)
+    foreach(name ${names})
+        add_library(arrow_ep_${name} STATIC IMPORTED GLOBAL)
+        set(file "lib/${CMAKE_STATIC_LIBRARY_PREFIX}${name}${CMAKE_STATIC_LIBRARY_SUFFIX}")
+        if(multi_config)
+            foreach(cfg ${configs})
+                string(TOUPPER "${cfg}" cfg_upper)
+                set_property(TARGET arrow_ep_${name} PROPERTY
+                    IMPORTED_LOCATION_${cfg_upper} "${arrow_root}/${cfg}/${file}")
+            endforeach()
+        else()
+            set_property(TARGET arrow_ep_${name} PROPERTY IMPORTED_LOCATION "${install_dir}/${file}")
+        endif()
+        list(APPEND imported arrow_ep_${name})
+    endforeach()
+    list(GET imported 0 arrow)
+    list(GET imported 1 parquet)
+    list(GET imported 2 bundled)
+
+    add_library(quiver_parquet INTERFACE)
+    add_dependencies(quiver_parquet arrow_ep)
+    # SYSTEM: Arrow's headers are not held to this project's warning level.
+    target_include_directories(quiver_parquet SYSTEM INTERFACE "${install_dir}/include")
+    # Without these two, Arrow's headers declare everything __declspec(dllimport) on Windows.
+    target_compile_definitions(quiver_parquet INTERFACE ARROW_STATIC PARQUET_STATIC)
+    target_link_libraries(quiver_parquet INTERFACE
+        ${parquet} ${arrow} ${bundled} Threads::Threads ${CMAKE_DL_LIBS})
+    if(WIN32)
+        target_link_libraries(quiver_parquet INTERFACE ws2_32)
+    elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        target_link_libraries(quiver_parquet INTERFACE rt)
+        # Arrow marks its API visibility("default") even in a static build, so without this
+        # libquiver.so would export all of Arrow, and a process that also loads another Arrow
+        # (pyarrow) could bind one's calls to the other's code. Windows exports only what is
+        # declared dllexport, which ARROW_STATIC turns off. macOS is NOT covered: the symbols are
+        # exported there, kept apart from another Arrow only by the two-level namespace.
+        target_link_options(quiver_parquet INTERFACE
+            "LINKER:--exclude-libs,libparquet.a:libarrow.a:libarrow_bundled_dependencies.a")
+    endif()
+endfunction()
+quiver_add_arrow()
+
 # argparse for CLI argument parsing (header-only)
 FetchContent_Declare(argparse
     GIT_REPOSITORY https://github.com/p-ranav/argparse.git

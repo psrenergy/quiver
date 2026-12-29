@@ -25,6 +25,8 @@ include/quiver/binary/      # Binary subsystem headers (binary file I/O)
   dimension.h                 # Dimension struct (name, size, optional TimeProperties)
   time_properties.h           # TimeFrequency enum, TimeProperties struct
   time_constants.h            # Time dimension size constraints
+include/quiver/parquet/     # ParquetFile: self-describing Parquet files (C++ only)
+  parquet_file.h              # ParquetMetadata, ParquetDimension, ParquetLabel, ParquetFile class (Pimpl, hides Arrow)
 include/quiver/expression/  # Expression subsystem headers (lazy expressions on .qvr files)
   abstract_expression.h       # AbstractExpression base (node, get_metadata, save, aggregate, *_agents) + AggregateOperation
   expression.h                # Expression value type, + - * / operator overloads, save engine
@@ -1203,6 +1205,90 @@ Profiled with 480×500×31 dimensions (~7.3M read/write calls). Main hot-path co
 1. **`unordered_map<string, int64_t>` dims parameter (~40% of total time):** Every read/write constructs a hash map with string keys. Hashing, heap allocation for strings/buckets, and `find()` lookups dominate. Indexed `vector<int64_t>` overloads were prototyped and dropped in favor of API simplicity — the map-based form is the single supported entry point. Hot-path consumers (e.g., `ExpressionFile::compute_row`, `Expression::save`) cache the `unordered_map` across calls to amortize the allocation. Do not reintroduce indexed overloads without revisiting that decision.
 2. **`validate_dimension_values` (~19% of total time):** Called on every read/write. Checks dimension count, name existence, bounds, and time-dimension consistency (date arithmetic via `add_offset_from_int`/`position_in_parent`). Could be made opt-in or skippable when callers guarantee correct values (e.g., when iterating via `next_dimensions()`).
 3. **`vector<double>` allocation per read (~3%):** Each `read()` allocates a new vector. A `read_into(buffer, dims)` overload writing into caller-provided storage would eliminate this.
+
+## Parquet Files
+
+`ParquetFile` (`src/parquet/parquet_file.cpp`, one file) is a separate file type from the binary
+subsystem above and shares only its calendar code. User-facing layout: `docs/parquet_files.md`;
+the decisions and their reasons: root `AGENTS.md`.
+
+- **Arrow is the only format code.** Writing goes through `parquet::arrow::FileWriter` with
+  `store_schema()` (the stored Arrow schema is what carries field metadata; schema-level metadata
+  becomes the footer key-values); reading through the low-level `parquet::ParquetFileReader`.
+  Paths go to Arrow's `FileOutputStream`/`ReadableFile`, which read them as UTF-8 on Windows
+  (`BinaryFile`'s streams use the active code page).
+- **Columns.** `dimension_columns` lists the dimension columns in file order: each dimension
+  without a frequency, and `nullptr` once, where the first time dimension is declared, for the one
+  time column (`TIME_COLUMN`, `datetime`). `arrow_schema`, `writer_properties`, `open_reader` and
+  `decode_group` all go through it. `sorted_columns` is how many of them `sorting_columns`
+  declares: all, unless a plain dimension is declared between two time dimensions, in which case
+  only those before `datetime`.
+- **The calendar is computed once, at open.** A *time cell* is one combination of the time
+  indices, numbered with the first time dimension outermost (`time_cells` of them, the product of
+  the time sizes). `Impl::add_time_cells` walks them recursively from `initial_datetime` with
+  `TimeProperties::add_offset_from_int`, checking each inner one with `position_in_parent`; a
+  failed check marks the whole subtree as not existing. It fills `time_rank` (`time_cells + 1`
+  entries: how many existing time cells come before each, so a range of time cells holds
+  `time_rank[b] - time_rank[a]` that exist) and, in mode `'w'` only, `timestamps` (the start of
+  the innermost period of each existing one; `read` never needs it). A file with no time
+  dimension has one time cell. `validate` refuses more than `MAX_TIME_CELLS` (2^27: 1 GiB of
+  table to read, 2 GiB to write; `ponytail:` comment), and an outermost time dimension that ends
+  after the year 2261 (`LAST_YEAR`; `initial_datetime` must be in `FIRST_YEAR` 1678 to 2261: libstdc++'s `system_clock` counts int64 nanoseconds, 1677 to 2262, and past it Linux wrote timestamps that went
+  backwards under a `sorting_columns` that said sorted); with that, a valid calendar has at most
+  about 5 million time cells, so the 2^27 ceiling is only a backstop. The table is built by
+  `Impl::build_time_table`, apart from `set_metadata`: see "Opening for reading". `calendar_of` builds the
+  `BinaryMetadata` the calendar functions take (a time dimension's parent is the time dimension
+  before it; `initial_value` is unused), and `validate` runs `validate_time_dimension_metadata()`
+  on it, wrapping its message as `Cannot open_file: invalid time dimensions: ...`.
+- **The row of a cell is arithmetic on that table.** Whether a cell exists depends on its time
+  indices only, so `Impl::locate(indices)` walks the dimensions once: a plain dimension adds
+  `index x (rows under one of its values)`, a time dimension adds the existing time cells before
+  its index inside the parent period, times the plain dimensions still to come. An empty range
+  under a time index is a calendar cell that does not exist, and `locate` reports which dimension
+  (`missing`); `cell_of` (behind both `read` and `write`) turns that into the Pattern 1 refusal.
+  `rows` is `time_rank.back() x plain_cells`.
+- **Writing** appends rows to one Arrow builder per column and hands them to
+  `WriteRecordBatch` every `batch_rows` rows; Arrow starts a new row group at
+  `max_row_group_length` (`clamp(2^23 / labels, 1, 2^20)` rows), so memory is one row group.
+  The writer counts in *cells* (`next_cell`, every combination of the indices, which is the order
+  `write` enforces), and `append_row` drops a cell that `locate` says does not exist, so no
+  padding row is written; at most about 10% of the cells are dropped that way (744 against 672
+  hours). `write` fills the cells it skips with nulls first, and `close` fills the rest.
+- **Reading** maps the cell to a row (`locate`), finds the row group in `group_ends`, and decodes every label
+  column of that group into `cache` (NaN for null). One group is cached (marked `ponytail:`); the
+  page index is written but `read` does not use it.
+- **Opening for reading** requires `created_by` to start with `quiver ` and the footer key
+  `quiver` to parse and validate, then checks the footer schema against it: the row count (the
+  cells that exist), every column's name and physical type, a dimension column and `datetime`
+  being required (`INT32` and `INT64`), a label being an optional non-repeated `DOUBLE`
+  (`decode_group` casts the column reader and reads definition levels on that assumption), and no
+  row group above
+  `max_group_rows` (what `decode_group` allocates). **Order matters**: `set_metadata` only
+  validates, the columns, the row groups and a cheap bound on the footer's row count (between
+  7/8 of the cells and the cells; the calendar drops at most 3 days of 31) are checked next, and
+  only then is the time table built and the exact row count compared. Built first, a 7 kB file
+  whose JSON declared 2^27 hours cost 4.7 s and 2.8 GiB before it was refused. Nothing in a
+  footer is checksummed, so a forgery that also fakes the row counts of a hundred row groups
+  still gets its table built, up to the ceiling above. It does not check encodings. Arrow decodes the
+  footer before any of this, so `ReaderProperties` caps its Thrift string size at the file size
+  and its container size at `size / 64 + 16`; the same properties turn page CRC verification on,
+  so a corrupted page is a `Failed to read`, not data (measured with pyarrow 27.0.0, single
+  thread: +22% decode time on incompressible doubles, nothing measurable on a file that
+  compresses 10x).
+- **`validate`** runs for `'w'` and for a reopened footer alike: names (an `unordered_set`; a
+  linear scan made a 100,000-label reopen take 95 s in Debug, now 10 s; `datetime` is refused in
+  any case), sizes, the time-cell ceiling, their product
+  fitting an int64 (it overflowed into a divide by zero), and `initial_datetime` surviving
+  `format_utc` / `parse_iso8601`. Text that is not UTF-8 fails in nlohmann's `dump`, which
+  `open_writer` reports as Pattern 1 before the file is created.
+- **The `layout` footer text** is assembled per file from five constants (`LAYOUT_HEAD`,
+  `LAYOUT_TIME` only with a time dimension, `LAYOUT_ORDER`, `LAYOUT_UNSORTED` only when
+  `sorted_columns` is short of the dimension columns, `LAYOUT_TAIL`). It is the file's only
+  documentation for a reader without Quiver, and was reviewed by an agent given nothing but the
+  files: keep it true for every file (a week is not `date_trunc('week')`; a nested size can be
+  below its period's length).
+- Error messages follow the three patterns: `Cannot open_file|read|write: ...` for every
+  precondition, `Failed to open_file|read|write|close: '<path>': <Arrow's message>` for I/O.
 
 ## Expression Subsystem
 
