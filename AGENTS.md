@@ -9,6 +9,7 @@ area's internals live in the AGENTS.md next to it (loaded automatically when wor
 
 ```
 include/quiver/ + src/    # C++ core, Sandbox, binary + expression subsystems -> src/AGENTS.md
+src/parquet/             # ParquetFile: self-describing Parquet files, C++ only (Apache Arrow)
 src/xlsx/                # Internal XLSX reader, Lua-only (OpenXLSX)
 src/json/                # Internal JSON reader, Lua-only (nlohmann/json)
 include/quiver/c/ + src/c/ # C API for FFI                                       -> src/c/AGENTS.md
@@ -23,7 +24,8 @@ scripts/                  # build-all/test-all/clean-all.bat, format.bat, tidy.b
                           # assert_version.py (check + bump), validate_wheel*.py + test-wheel-install.bat,
                           # ci/{dispatch_workflow.sh, native_s3.sh}, julia/generate_artifacts.jl
 cmake/                    # CompilerOptions.cmake, Dependencies.cmake, Platform.cmake
-docs/                     # User-facing docs: introduction, rules, attributes, migrations, time_series
+docs/                     # User-facing docs: introduction, rules, attributes, migrations, time_series,
+                          # parquet_files
 assets/                   # logo.svg
 ```
 
@@ -76,6 +78,57 @@ Settled questions — don't relitigate without the user; each was decided delibe
   adds a synthetic 0-based `vector_index`). The only asymmetric reader/writer pair in those bindings, and deliberate for now:
   the columnar shape is the canonical cross-binding one for group *writes* (it is what the C API
   takes), and changing either side is a breaking API change, not a fix.
+- **`ParquetFile` is a second file type, an ordinary Parquet file that describes itself, and C++
+  only for now.** `quiver::ParquetFile` (`include/quiver/parquet/parquet_file.h`,
+  `src/parquet/parquet_file.cpp`) is separate from `BinaryFile`: the `.qvr` format, expressions and
+  converters are untouched, and nothing converts between the two. The goal is a file an agent or a
+  generic tool can use when handed only the `.parquet`. Decided: written and read through Apache
+  Arrow C++'s parquet module, no hand-written format code; wide layout, one row per cell, dense
+  and sorted, a column per dimension then a nullable `DOUBLE` per label; a non-time dimension is a
+  required `INT32` 1-based index; a time dimension is a `TIMESTAMP(isAdjustedToUTC=false, MICROS)`
+  column holding the start of its period, computed by the binary subsystem's calendar code
+  (`TimeProperties::add_offset_from_int`, `position_in_parent`, `BinaryMetadata`'s time
+  validation, reached through an internal `BinaryMetadata` built by `calendar_of`); real nulls
+  (NaN in the API); its own `ParquetMetadata` (file description, per-dimension description and
+  frequency, per-label unit and description), not `BinaryMetadata`; paths extensionless, UTF-8;
+  modes `'r'` and `'w'` only; writes in increasing cell order with one row group in memory; reads
+  random access, with page CRCs verified; no C API and no binding; `open_file(path, 'r')` accepts
+  only files `ParquetFile` wrote: `created_by`, the `quiver` key, and then the footer schema
+  against that key (column names, physical types, a nullable `DOUBLE` per label, row count, row
+  groups no larger than the writer makes), because `read` decodes on the strength of it — a
+  look-alike with a string column crashed `read`, and one 30M-row group of nulls in 157 KB cost
+  529 MB. Arrow decodes a whole footer before any of that, so its Thrift limits follow the file
+  size (strings: the file size; lists: `size / 64 + 16`, where the least a column was seen to
+  take is 340 bytes); no crafted footer was built to test them. `initial_datetime` must be a
+  whole second in years 0001 to 9999, since it is stored as ISO text, and the product of the
+  dimension sizes must fit an int64. Everything in the metadata is in the file three ways: column names, Arrow field metadata
+  (`role`, `unit`, `description`, `frequency`, via the stored `ARROW:schema`), and the footer keys
+  `description`, `layout` (an English paragraph: what a cell, a label and each time column are,
+  what `initial_datetime` and the padded rows mean, the filter that drops them, and the DuckDB
+  query for the `quiver` key — written after an agent given only the files had to guess those) and
+  `quiver` (JSON, which is what reopening reads). Format: version 2.6, data pages V2, page CRCs, page index, statistics, `sorting_columns`,
+  Zstandard. Encodings were measured (table in `docs/parquet_files.md`): `DELTA_BINARY_PACKED` for
+  the dimension columns; `PLAIN` for the values, because `BYTE_STREAM_SPLIT` is 4% to 13% smaller
+  on full-precision values but 26% to 72% larger on values that repeat, and a dictionary is the
+  reverse and slower to write. **A calendar cell that does not exist** (day 30 of February when
+  the day dimension has 31) is still a row, since the file is dense: its inner time column is
+  null, its values are null, and `read`/`write` refuse it, as `BinaryFile` does — open, for the
+  maintainer. Measured in a Release build on the development machine (table in the doc): 86 to
+  134 MB/s of values written and 270 to 420 MB/s read in file order at 20 labels, a 561 MB payload
+  written and read back within an 82 MB peak working set, about 2 million rows per second with a
+  single label (the per-row calendar and builder cost), and about 5 MB/s in a Debug build.
+  `libquiver.dll` with Arrow linked is 13.2 MB in Release and 62 MB in Debug. pyarrow 27.0.0,
+  DuckDB 2.0.1 and polars 2.2.0 read the files with every value, null and timestamp equal to an
+  independent model of the calendar; that check was run by hand and is in no suite or CI job.
+  Known limits: Parquet2.jl 0.2.37 does not read the files (no `DELTA_BINARY_PACKED`);
+  a file with very many labels gets small row groups (`2^23 / labels` rows) and a column chunk per
+  label per group, and the footer grows with both: measured about 635 bytes per label plus about
+  120 per label for each further row group, so a 100,000-label file of 24 rows is 82 MB of which
+  64 MB is footer, and pyarrow needs 1 s and a Debug `open_file` 10 s to open it (comfortable to
+  about 5,000 labels, table in the doc); a file is a valid Parquet file only once closed (a
+  process that dies leaves 4 bytes, and nothing writes to a temporary name) and nothing stops two
+  writers on one path — both open, for the maintainer; the published binaries would
+  embed Arrow and its bundled dependencies with no licence or NOTICE text shipped yet.
 - **Binary + expression subsystems are exposed in Julia and Lua only.** Dart, Python, and JS
   deliberately do not expose them (no FFI consumer); the tests-at-every-layer rule has this one
   documented exception. Lua binds the C++ classes directly via sol2 (`src/sandbox/binary.cpp` and
@@ -618,6 +671,33 @@ JS has no generator — update the hand-written symbol table in `bindings/js/src
   pugixml 1.15, nowide 11.3.1 on Windows); its CMake policy-floor override is scoped to the
   dependency for CMake 4. Documentation/examples/tests/benchmarks/LTO are disabled.
   nlohmann/json v3.12.0 is header-only and build-only; its tests and installation are disabled.
+- **Apache Arrow C++ 27.0.0 (parquet module, for `ParquetFile`) is the one dependency not added by
+  FetchContent.** `quiver_add_arrow()` in `cmake/Dependencies.cmake` builds it with
+  `ExternalProject` into `build/arrow/` (source `src/arrow_ep`, build `b/`, Arrow's own fetched
+  dependencies `d/`, install `<Config>/`) and exposes it as the INTERFACE target `quiver_parquet`:
+  three imported static archives (`parquet`, `arrow`, `arrow_bundled_dependencies`), the
+  `ARROW_STATIC`/`PARQUET_STATIC` definitions and the system libraries Arrow needs. It is linked
+  PRIVATE into `quiver`, and into `quiver_tests` (its own copy, for the tests that read a file
+  back through Arrow's reader). It runs as a separate CMake process because Arrow as a
+  subdirectory would share this project's namespaces (targets, `install()` rules, an overridden
+  `find_package(Boost)`, directory-scope flags), so the toolchain is forwarded by hand: compiler
+  (not under Visual Studio), compiler launcher, build type, MSVC runtime, and on macOS
+  architecture, sysroot and the 13.3 deployment floor. `CMAKE_<LANG>_FLAGS` are not forwarded, so a
+  coverage build does not instrument Arrow. The build is minimal: static only, `ARROW_PARQUET` +
+  `ARROW_WITH_ZSTD` (`ARROW_WITH_SNAPPY=OFF`), `ARROW_DEPENDENCY_SOURCE=BUNDLED` (Arrow downloads
+  and builds Thrift, Boost, zlib, zstd, simdjson, xsimd and uriparser itself), no
+  mimalloc/re2/utf8proc/tests/utilities/encryption, `ARROW_SIMD_LEVEL=NONE` with
+  `ARROW_RUNTIME_SIMD_LEVEL=NONE` (the pre-AVX2 rule of `CSV_NO_SIMD`), `HAVE_REALLOCARRAY=OFF`
+  (uriparser on glibc 2.26 to 2.28), and on Windows Git's `patch.exe` for Arrow's Boost patch.
+  Each configuration installs into its own directory, and on Linux the target adds
+  `--exclude-libs` for the three archives so `libquiver.so` does not export Arrow. The function
+  was ported unchanged from the `rs/parquet-binary` branch, where it was verified on Windows
+  (Ninja Debug, Visual Studio Release, the Dart hook) and in the manylinux2014 GCC 11 image; on
+  this branch only Windows with Ninja (MSVC, Debug and Release) has been built, and no CI job has
+  run. Costs to expect, as measured on that branch (Windows, MSVC, Ninja, Debug, 14 cores): Arrow
+  alone builds in about 7 minutes, the build tree grows by about 3 GB, and Boost unpacks files 204
+  characters below the build directory, so a Windows machine without long paths needs a short
+  build path.
 - **Targets**: `quiver` (core), `quiver_c`, `quiver_cli`, `quiver_tests`, `quiver_c_tests`,
   `quiver_benchmark`, `quiver_sandbox`. Outputs: executables/DLLs → `build/bin/`, libs → `build/lib/`.
   There is no `install()`/`find_package(quiver)` package: a C++ consumer adds Quiver with
@@ -897,6 +977,16 @@ Builder for element creation with fluent API:
 ```cpp
 Element().set("label", "Item 1").set("value", 42).set("tags", {"a", "b"})
 ```
+
+### Parquet Files (C++ only)
+`ParquetFile` (`quiver/parquet/parquet_file.h`) writes and reads a self-describing Parquet file,
+`path` + `.parquet`: `open_file(path, mode, metadata?)` with modes `'r'`/`'w'`, `write(data, dims)`
+in increasing cell order (skipped cells are nulls), random-access `read(dims)`, `get_metadata()`,
+`get_file_path()`, `close()`. `ParquetMetadata` holds the file description, the dimensions (name,
+size, description, optional `TimeFrequency`), the labels (name, unit, description) and the initial
+datetime. Not bound to the C API or any binding yet — the one current exception to "all public
+C++ methods are bound", by decision (see Design Decisions). User documentation:
+`docs/parquet_files.md`; internals: `src/AGENTS.md` ("Parquet Files").
 
 ### Binary & Expression Subsystems (Julia + Lua)
 `.qvr` binary file I/O with `.toml` metadata sidecars (`BinaryFile`, `bin_to_csv`/`csv_to_bin`,

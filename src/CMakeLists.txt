@@ -46,6 +46,7 @@ set(QUIVER_SOURCES
     binary/csv_converter.cpp
     binary/binary_metadata.cpp
     binary/time_properties.cpp
+    parquet/parquet_file.cpp
     expression/expression.cpp
     expression/expression_file.cpp
     expression/expression_scalar.cpp
@@ -56,6 +57,11 @@ set(QUIVER_SOURCES
     expression/expression_aggregate_agents.cpp
     expression/expression_select_agents.cpp
     expression/expression_rename_agents.cpp
+)
+
+# The Parquet footer's created_by names the library version
+set_source_files_properties(parquet/parquet_file.cpp PROPERTIES
+    COMPILE_DEFINITIONS QUIVER_VERSION="${PROJECT_VERSION}"
 )
 
 # Build type
@@ -113,6 +119,8 @@ target_link_libraries(quiver
         OpenXLSX::OpenXLSX
         # Direct edge for the pugixml DOM header src/xlsx reaches through XLXmlParser.hpp.
         pugixml::static
+        # Apache Arrow's parquet module, static (cmake/Dependencies.cmake).
+        quiver_parquet
 )
 
 # Set library properties

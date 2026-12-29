@@ -29,6 +29,7 @@ add_executable(quiver_tests
     test_issues.cpp
     test_iteration.cpp
     test_migrations.cpp
+    test_parquet_file.cpp
     test_row_result.cpp
     test_sandbox_all_types.cpp
     test_sandbox_binary.cpp
@@ -69,6 +70,9 @@ target_link_libraries(quiver_tests
         quiver_compiler_options
         GTest::gtest_main
         GTest::gmock
+        # test_parquet_file.cpp reads ParquetFile's output through Arrow's generic reader. quiver links
+        # Arrow PRIVATE and exports none of it, so the test executable links its own copy.
+        quiver_parquet
 )
 
 # path_policy.cpp and the test include "sandbox/path_policy.h".

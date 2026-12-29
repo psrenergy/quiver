@@ -25,6 +25,8 @@ include/quiver/binary/      # Binary subsystem headers (binary file I/O)
   dimension.h                 # Dimension struct (name, size, optional TimeProperties)
   time_properties.h           # TimeFrequency enum, TimeProperties struct
   time_constants.h            # Time dimension size constraints
+include/quiver/parquet/     # ParquetFile: self-describing Parquet files (C++ only)
+  parquet_file.h              # ParquetMetadata, ParquetDimension, ParquetLabel, ParquetFile class (Pimpl, hides Arrow)
 include/quiver/expression/  # Expression subsystem headers (lazy expressions on .qvr files)
   abstract_expression.h       # AbstractExpression base (node, get_metadata, save, aggregate, *_agents) + AggregateOperation
   expression.h                # Expression value type, + - * / operator overloads, save engine
@@ -1203,6 +1205,51 @@ Profiled with 480×500×31 dimensions (~7.3M read/write calls). Main hot-path co
 1. **`unordered_map<string, int64_t>` dims parameter (~40% of total time):** Every read/write constructs a hash map with string keys. Hashing, heap allocation for strings/buckets, and `find()` lookups dominate. Indexed `vector<int64_t>` overloads were prototyped and dropped in favor of API simplicity — the map-based form is the single supported entry point. Hot-path consumers (e.g., `ExpressionFile::compute_row`, `Expression::save`) cache the `unordered_map` across calls to amortize the allocation. Do not reintroduce indexed overloads without revisiting that decision.
 2. **`validate_dimension_values` (~19% of total time):** Called on every read/write. Checks dimension count, name existence, bounds, and time-dimension consistency (date arithmetic via `add_offset_from_int`/`position_in_parent`). Could be made opt-in or skippable when callers guarantee correct values (e.g., when iterating via `next_dimensions()`).
 3. **`vector<double>` allocation per read (~3%):** Each `read()` allocates a new vector. A `read_into(buffer, dims)` overload writing into caller-provided storage would eliminate this.
+
+## Parquet Files
+
+`ParquetFile` (`src/parquet/parquet_file.cpp`, one file) is a separate file type from the binary
+subsystem above and shares only its calendar code. User-facing layout: `docs/parquet_files.md`;
+the decisions and their reasons: root `AGENTS.md`.
+
+- **Arrow is the only format code.** Writing goes through `parquet::arrow::FileWriter` with
+  `store_schema()` (the stored Arrow schema is what carries field metadata; schema-level metadata
+  becomes the footer key-values); reading through the low-level `parquet::ParquetFileReader`.
+  Paths go to Arrow's `FileOutputStream`/`ReadableFile`, which read them as UTF-8 on Windows
+  (`BinaryFile`'s streams use the active code page).
+- **Rows are computed, never stored twice.** `Impl::dimension_values(cell)` yields what every
+  dimension column holds on a row: the index, or for a time dimension the start of its period in
+  microseconds, folding `TimeProperties::add_offset_from_int` over the time dimensions from
+  `initial_datetime` and checking each inner one with `position_in_parent`. A failed check makes
+  that dimension and every time dimension after it null: the calendar cell does not exist.
+  `cell_of` (behind both `read` and `write`) refuses such a cell. `calendar_of` builds the
+  `BinaryMetadata` those functions take (a time dimension's parent is the time dimension before
+  it; `initial_value` is unused), and `validate` runs `validate_time_dimension_metadata()` on it,
+  wrapping its message as `Cannot open_file: invalid time dimensions: ...`.
+- **Writing** appends rows to one Arrow builder per column and hands them to
+  `WriteRecordBatch` every `batch_rows` rows; Arrow starts a new row group at
+  `max_row_group_length` (`clamp(2^23 / labels, 1, 2^20)` rows), so memory is one row group.
+  `write` fills the cells it skips with nulls first, and `close` fills the rest.
+- **Reading** maps the cell to a row, finds the row group in `group_ends`, and decodes every label
+  column of that group into `cache` (NaN for null). One group is cached (marked `ponytail:`); the
+  page index is written but `read` does not use it.
+- **Opening for reading** requires `created_by` to start with `quiver ` and the footer key
+  `quiver` to parse and validate, then checks the footer schema against it: the row count, every
+  column's name and physical type, a label being an optional non-repeated `DOUBLE` (`decode_group`
+  casts the column reader and reads definition levels on that assumption), and no row group above
+  `max_group_rows` (what `decode_group` allocates). It does not check encodings. Arrow decodes the
+  footer before any of this, so `ReaderProperties` caps its Thrift string size at the file size
+  and its container size at `size / 64 + 16`; the same properties turn page CRC verification on,
+  so a corrupted page is a `Failed to read`, not data (measured with pyarrow 27.0.0, single
+  thread: +22% decode time on incompressible doubles, nothing measurable on a file that
+  compresses 10x).
+- **`validate`** runs for `'w'` and for a reopened footer alike: names (an `unordered_set`; a
+  linear scan made a 100,000-label reopen take 95 s in Debug, now 10 s), sizes, their product
+  fitting an int64 (it overflowed into a divide by zero), and `initial_datetime` surviving
+  `format_utc` / `parse_iso8601`. Text that is not UTF-8 fails in nlohmann's `dump`, which
+  `open_writer` reports as Pattern 1 before the file is created.
+- Error messages follow the three patterns: `Cannot open_file|read|write: ...` for every
+  precondition, `Failed to open_file|read|write|close: '<path>': <Arrow's message>` for I/O.
 
 ## Expression Subsystem
 

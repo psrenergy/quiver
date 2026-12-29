@@ -7,5 +7,6 @@
 #include "database.h"
 #include "element.h"
 #include "export.h"
+#include "parquet/parquet_file.h"
 
 #endif  // QUIVER_H
