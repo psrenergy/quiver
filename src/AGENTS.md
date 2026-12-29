@@ -1233,9 +1233,9 @@ the decisions and their reasons: root `AGENTS.md`.
   the innermost period of each existing one; `read` never needs it). A file with no time
   dimension has one time cell. `validate` refuses more than `MAX_TIME_CELLS` (2^27: 1 GiB of
   table to read, 2 GiB to write; `ponytail:` comment), and an outermost time dimension that ends
-  after the year 9999 (`std::chrono`'s years wrap soon after, which wrote timestamps that went
+  after the year 2261 (`LAST_YEAR`; `initial_datetime` must be in `FIRST_YEAR` 1678 to 2261: libstdc++'s `system_clock` counts int64 nanoseconds, 1677 to 2262, and past it Linux wrote timestamps that went
   backwards under a `sorting_columns` that said sorted); with that, a valid calendar has at most
-  about 89 million time cells, so the 2^27 ceiling is only a backstop. The table is built by
+  about 5 million time cells, so the 2^27 ceiling is only a backstop. The table is built by
   `Impl::build_time_table`, apart from `set_metadata`: see "Opening for reading". `calendar_of` builds the
   `BinaryMetadata` the calendar functions take (a time dimension's parent is the time dimension
   before it; `initial_value` is unused), and `validate` runs `validate_time_dimension_metadata()`

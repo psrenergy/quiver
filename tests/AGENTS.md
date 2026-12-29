@@ -121,7 +121,7 @@ C++ core and C API suites live here; binding suites live in each binding's `test
   unchanged forgery must open, so each refusal is owed to the one thing its case changes (bad
   JSON, a fractional size, a renamed column, a string label column, a missing row, half a file;
   and with time dimensions a row per combination instead of per existing cell, a missing row, a
-  nullable `datetime`, a renamed `datetime`; and one row under metadata that declares 60 million
+  nullable `datetime`, a renamed `datetime`; and one row under metadata that declares 2 million
   hours, which must be refused within 2 seconds, i.e. before the time table is built: without
   that order the open takes about 15 seconds in Debug).
   pyarrow, DuckDB and polars were checked by hand, not by a suite.

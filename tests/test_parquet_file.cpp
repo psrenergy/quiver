@@ -888,7 +888,7 @@ TEST_F(ParquetFileTest, OpenValidatesItsArguments) {
     rejects([](auto& m) { std::swap(m.dimensions[1], m.dimensions[2]); }, "invalid time dimensions: ");
     rejects(
         [](auto& m) { *m.initial_datetime += milliseconds{500}; },
-        "initial_datetime must be a whole second in the years 0001 to 9999"
+        "initial_datetime must be a whole second in the years 1678 to 2261"
     );
     rejects([](auto& m) { m.labels[0].unit = "A\xE7\xE3o"; }, "a name, unit or description is not valid UTF-8");
     // 2^31 x 2^31 x 2^31 cells do not fit in an int64
@@ -903,14 +903,14 @@ TEST_F(ParquetFileTest, OpenValidatesItsArguments) {
         [](auto& m) { m.dimensions = {{"hour", (int64_t{1} << 27) + 1, "", TimeFrequency::Hourly}}; },
         "the time dimensions hold 134217729 cells; the most a file can have is 134217728"
     );
-    // The timestamps stop at the year 9999, as initial_datetime does. From 2024-02-10T07:00:
-    const std::string late = ", which from initial_datetime ends after the year 9999";
+    // The timestamps stop at the year 2261, the last one a nanosecond clock holds whole. From 2024-02-10T07:00:
+    const std::string late = ", which from initial_datetime ends after the year 2261";
     const auto outermost = [](TimeFrequency frequency, int64_t size) {
         return [=](auto& m) { m.dimensions = {{"t", size, "", frequency}}; };
     };
-    rejects(outermost(TimeFrequency::Yearly, 7977), "dimension 't' has size 7977" + late);
-    rejects(outermost(TimeFrequency::Monthly, 7976 * 12 + 12), "dimension 't' has size 95724" + late);
-    const int64_t days_left = (sys_days{10000y / January / 1} - sys_days{2024y / February / 10}).count();
+    rejects(outermost(TimeFrequency::Yearly, 239), "dimension 't' has size 239" + late);
+    rejects(outermost(TimeFrequency::Monthly, 238 * 12 + 12), "dimension 't' has size 2868" + late);
+    const int64_t days_left = (sys_days{2262y / January / 1} - sys_days{2024y / February / 10}).count();
     rejects(outermost(TimeFrequency::Weekly, days_left / 7 + 1), "dimension 't' has size");
     rejects(outermost(TimeFrequency::Daily, days_left + 1), "dimension 't' has size");
     rejects(
@@ -920,10 +920,10 @@ TEST_F(ParquetFileTest, OpenValidatesItsArguments) {
     EXPECT_FALSE(fs::exists(path + ".parquet"));  // rejected before the file is created
     {
         auto metadata = nested_metadata();
-        outermost(TimeFrequency::Yearly, 7976)(metadata);  // the last year is 9999
+        outermost(TimeFrequency::Yearly, 238)(metadata);  // the last year is 2261
         ParquetFile::open_file(path, 'w', metadata).close();
         const auto datetime = column<arrow::TimestampArray>(read_with_arrow(), "datetime");
-        EXPECT_EQ(datetime->Value(7975), micros(9999y / January / 1));
+        EXPECT_EQ(datetime->Value(237), micros(2261y / January / 1));
         fs::remove(path + ".parquet");
     }
 }
@@ -1014,8 +1014,8 @@ TEST_F(ParquetFileTest, RefusesAFileThatDoesNotMatchItsMetadata) {
     forge(nested->RenameColumns({"scenario", "day", "price"}).ValueOrDie(), nested_json);
     expect_error(open, mismatch);
 
-    // A few bytes of metadata that declare 60 million hours over one row: refused by the row count, before the table
-    // of those hours is built (it took seconds and gigabytes)
+    // A few bytes of metadata that declare 2 million hours (228 years) over one row: refused by the row count, before
+    // the table of those hours is built (it took seconds and gigabytes)
     auto one_hour = simple_metadata();
     one_hour.dimensions = {{"hour", 1, "", TimeFrequency::Hourly}};
     one_hour.initial_datetime = sys_days{2025y / January / 1};
@@ -1025,7 +1025,7 @@ TEST_F(ParquetFileTest, RefusesAFileThatDoesNotMatchItsMetadata) {
     reader.reset();
     forge(one_row, many_hours);
     EXPECT_NO_THROW(open());
-    many_hours.replace(many_hours.find("\"size\": 1"), 9, "\"size\": 60000000");
+    many_hours.replace(many_hours.find("\"size\": 1"), 9, "\"size\": 2000000");
     forge(one_row, many_hours);
     const auto before = std::chrono::steady_clock::now();
     expect_error(open, mismatch);

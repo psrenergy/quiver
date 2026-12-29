@@ -58,8 +58,8 @@ calendar rules as binary files:
   `floor(date_diff('day', <date of the initial datetime>, datetime::date) / 7) + 1`.
 - An inner index is a calendar position inside its parent's period (day of the month, hour of the
   month). The initial datetime only anchors the calendar: the cells of the first period that fall
-  before it are ordinary cells. It must be a whole second in the years 0001 to 9999, and the
-  outermost time dimension must end by the year 9999 too.
+  before it are ordinary cells. It must be a whole second in the years 1678 to 2261, and the
+  outermost time dimension must end by the year 2261 too (the years a nanosecond clock holds).
 - **A calendar cell that does not exist is not a row.** With 31 days declared in every month,
   February still has 28 or 29 rows per combination of the other dimensions, so the row count is
   the number of cells that exist, not the product of the sizes, and `datetime` is never null.
@@ -204,7 +204,7 @@ Release build was timed above 2,000 labels.
 Opening a file computes the calendar once: a table with 8 bytes (to read) or 16 bytes (to write)
 for every combination of the time indices (14 x 744 in the example), which is what makes the row
 of a cell a calculation and not a search. A file may have at most 2^27 such combinations; a
-calendar that ends by the year 9999 has at most about 89 million.
+calendar inside the years 1678 to 2261 has at most about 5 million.
 
 `read` verifies page checksums. Decoding with verification on, measured with pyarrow 27.0.0 on
 one thread, took 22% longer on incompressible doubles (94 ms against 77 ms for 64 MB) and the
@@ -296,5 +296,5 @@ const ParquetMetadata& read_back = file.get_metadata();
   and labels, all ignoring ASCII case (they are column names, and DuckDB matches columns
   case-insensitively); sizes are positive and their product fits a 64-bit integer; the sizes of
   the time dimensions multiply to at most 2^27; the outermost time dimension ends by the year
-  9999; at least one label; an initial datetime when a dimension has a frequency; all text is
+  2261; at least one label; an initial datetime when a dimension has a frequency; all text is
   UTF-8.

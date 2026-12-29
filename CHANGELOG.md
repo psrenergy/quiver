@@ -16,7 +16,7 @@ callers to change something are prefixed **BREAKING** and say what to do.
   are one `TIMESTAMP` column, `datetime`, the start of the row's innermost period, computed from
   the frequencies and the file's initial datetime; only calendar cells that exist are rows, so a
   February has 28 or 29 days of rows whatever size the day dimension declares, and `datetime` is a
-  reserved name. The calendar must end by the year 9999. Units and descriptions are field metadata; the file description,
+  reserved name. The calendar must lie in the years 1678 to 2261. Units and descriptions are field metadata; the file description,
   a layout paragraph and a JSON summary are footer key-values, so DuckDB, pyarrow, polars or an
   agent can use the file with no Quiver code. Written through Apache Arrow C++ 27.0.0 (a new
   private, static build dependency) in the current format: version 2.6, data pages V2 with CRC

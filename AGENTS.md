@@ -108,8 +108,8 @@ Settled questions — don't relitigate without the user; each was decided delibe
   529 MB. Arrow decodes a whole footer before any of that, so its Thrift limits follow the file
   size (strings: the file size; lists: `size / 64 + 16`, where the least a column was seen to
   take is 340 bytes); no crafted footer was built to test them. `initial_datetime` must be a
-  whole second in years 0001 to 9999, since it is stored as ISO text, the outermost time dimension
-  must end by the year 9999 (a 40,000-year file wrote wrapped, unsorted timestamps), and the product of the
+  whole second in years 1678 to 2261, and the outermost time dimension
+  must end by the year 2261: the calendar runs on `system_clock::time_point`, int64 nanoseconds on libstdc++ (1677 to 2262), and a file past that wrote wrapped, unsorted timestamps on Linux, and the product of the
   dimension sizes must fit an int64. Everything in the metadata is in the file three ways: column names, Arrow field metadata
   (`role`, `unit`, `description`, `frequency`, via the stored `ARROW:schema`; `datetime` has role
   `time`, the innermost frequency and a generated description naming the time dimensions), and

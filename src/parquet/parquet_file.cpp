@@ -82,9 +82,14 @@ constexpr int64_t MAX_BATCH_ROWS = int64_t{1} << 13;
 // ponytail: opening a file builds a table of every combination of the time indices (Impl's time_rank, and for a
 // writer timestamps), so that the row of a cell is computed and not searched. This is the ceiling: 8 bytes each to
 // read, 1 GiB, and 16 to write, 2 GiB.
-// A calendar that ends by the year 9999 (see validate) stays under it: 9999 years of hours are 2^26.4.
+// A calendar inside FIRST_YEAR to LAST_YEAR (see validate) stays far under it: 584 years of hours are 2^22.3.
 // A file with more would need the calendar computed per row again, or a table per time dimension.
 constexpr int64_t MAX_TIME_CELLS = int64_t{1} << 27;
+// ponytail: the calendar is computed in std::chrono::system_clock::time_point, which counts nanoseconds in an int64
+// on libstdc++ and so holds 1677-09-21 to 2262-04-11 there (MSVC and libc++ hold far more). These are the whole
+// years every platform holds; a wider calendar needs the calendar code to count in seconds.
+constexpr int FIRST_YEAR = 1678;
+constexpr int LAST_YEAR = 2261;
 
 const double NaN = std::numeric_limits<double>::quiet_NaN();
 
@@ -194,18 +199,26 @@ void validate(const ParquetMetadata& metadata) {
         cannot(operation, "initial_datetime is required when a dimension has a frequency");
     }
     // It is stored as ISO text, so what cannot be written that way would not be the same after a reopen
-    std::tm tm{};
-    if (metadata.initial_datetime && (!datetime::parse_iso8601(datetime::format_utc(*metadata.initial_datetime), tm) ||
-                                      datetime::tm_to_time_point(tm) != *metadata.initial_datetime)) {
-        cannot(operation, "initial_datetime must be a whole second in the years 0001 to 9999");
+    if (metadata.initial_datetime) {
+        const int year{chrono::year_month_day{chrono::floor<chrono::days>(*metadata.initial_datetime)}.year()};
+        std::tm tm{};
+        if (year < FIRST_YEAR || year > LAST_YEAR ||
+            !datetime::parse_iso8601(datetime::format_utc(*metadata.initial_datetime), tm) ||
+            datetime::tm_to_time_point(tm) != *metadata.initial_datetime) {
+            cannot(
+                operation,
+                "initial_datetime must be a whole second in the years " + std::to_string(FIRST_YEAR) + " to " +
+                    std::to_string(LAST_YEAR)
+            );
+        }
     }
     try {
         calendar_of(metadata).validate_time_dimension_metadata();
     } catch (const std::exception& e) {
         cannot(operation, std::string("invalid time dimensions: ") + e.what());
     }
-    // The outermost time dimension is the one whose size no calendar rule bounds, and past the year 9999 the
-    // timestamps are no longer dates a reader takes (std::chrono's years wrap around soon after)
+    // The outermost time dimension is the one whose size no calendar rule bounds, and past LAST_YEAR the
+    // timestamps wrap around where the clock counts nanoseconds
     const auto outermost =
         std::ranges::find_if(metadata.dimensions, [](const auto& d) { return d.frequency.has_value(); });
     if (outermost != metadata.dimensions.end()) {
@@ -213,15 +226,16 @@ void validate(const ParquetMetadata& metadata) {
         const chrono::year_month_day date{day};
         const int64_t days = day.time_since_epoch().count();
         const int64_t hour = chrono::floor<chrono::hours>(*metadata.initial_datetime - day).count();
-        const int64_t last_day = chrono::sys_days{chrono::year{9999} / 12 / 31}.time_since_epoch().count();
+        const int64_t last_day = chrono::sys_days{chrono::year{LAST_YEAR} / 12 / 31}.time_since_epoch().count();
         const int64_t size = outermost->size;
         bool ends_late = false;
         switch (*outermost->frequency) {
         case TimeFrequency::Yearly:
-            ends_late = static_cast<int>(date.year()) + size > 10000;
+            ends_late = static_cast<int>(date.year()) + size > LAST_YEAR + 1;
             break;
         case TimeFrequency::Monthly:
-            ends_late = static_cast<int>(date.year()) * 12 + static_cast<unsigned>(date.month()) - 1 + size > 120000;
+            ends_late = static_cast<int>(date.year()) * 12 + static_cast<unsigned>(date.month()) - 1 + size >
+                        (LAST_YEAR + 1) * 12;
             break;
         case TimeFrequency::Weekly:
             ends_late = days + size * 7 > last_day + 1;
@@ -237,7 +251,7 @@ void validate(const ParquetMetadata& metadata) {
             cannot(
                 operation,
                 "dimension '" + outermost->name + "' has size " + std::to_string(size) +
-                    ", which from initial_datetime ends after the year 9999"
+                    ", which from initial_datetime ends after the year " + std::to_string(LAST_YEAR)
             );
         }
     }
