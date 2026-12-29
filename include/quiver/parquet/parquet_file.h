@@ -18,8 +18,9 @@ struct ParquetDimension {
     std::string name;
     int64_t size;
     std::string description;  // optional: empty is none
-    // Set for a time dimension: its column holds the start of the row's period as a TIMESTAMP, not the index.
-    // A time dimension nests inside the time dimension before it (binary files' rules: docs/parquet_files.md).
+    // Set for a time dimension. A time dimension nests inside the time dimension before it (binary files' rules:
+    // docs/parquet_files.md), and in the file all of them are the one TIMESTAMP column "datetime", so no dimension
+    // or label can be named that.
     std::optional<TimeFrequency> frequency;
 };
 
@@ -38,8 +39,9 @@ struct ParquetMetadata {
     std::optional<std::chrono::system_clock::time_point> initial_datetime;
 };
 
-// An ordinary, self-describing Parquet file: one row per cell, a column per dimension and a nullable DOUBLE
-// column per label. Layout and footer: docs/parquet_files.md.
+// An ordinary, self-describing Parquet file: one row per cell that exists on the calendar, an index column per
+// dimension without a frequency, one "datetime" column for the time dimensions and a nullable DOUBLE column per
+// label. Layout and footer: docs/parquet_files.md.
 class QUIVER_API ParquetFile {
 public:
     ~ParquetFile();
@@ -62,8 +64,9 @@ public:
     // Completes a file open for writing: cells never written are nulls. The destructor closes too.
     void close();
 
-    // dims holds a 1-based index for every dimension, time dimensions included. One value per label.
-    // A null in the file is NaN here, in both directions.
+    // dims holds a 1-based index for every dimension, time dimensions included; an index past the end of its
+    // period (day 30 of February) names no cell and is refused. One value per label. A null in the file is NaN
+    // here, in both directions.
     std::vector<double> read(const std::unordered_map<std::string, int64_t>& dims);
     // Cells must be written in increasing order (first dimension outermost); skipped cells are nulls.
     void write(const std::vector<double>& data, const std::unordered_map<std::string, int64_t>& dims);

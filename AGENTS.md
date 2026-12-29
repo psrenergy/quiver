@@ -83,43 +83,64 @@ Settled questions — don't relitigate without the user; each was decided delibe
   `src/parquet/parquet_file.cpp`) is separate from `BinaryFile`: the `.qvr` format, expressions and
   converters are untouched, and nothing converts between the two. The goal is a file an agent or a
   generic tool can use when handed only the `.parquet`. Decided: written and read through Apache
-  Arrow C++'s parquet module, no hand-written format code; wide layout, one row per cell, dense
-  and sorted, a column per dimension then a nullable `DOUBLE` per label; a non-time dimension is a
-  required `INT32` 1-based index; a time dimension is a `TIMESTAMP(isAdjustedToUTC=false, MICROS)`
-  column holding the start of its period, computed by the binary subsystem's calendar code
-  (`TimeProperties::add_offset_from_int`, `position_in_parent`, `BinaryMetadata`'s time
-  validation, reached through an internal `BinaryMetadata` built by `calendar_of`); real nulls
-  (NaN in the API); its own `ParquetMetadata` (file description, per-dimension description and
+  Arrow C++'s parquet module, no hand-written format code; wide layout, one row per cell, the
+  dimension columns then a nullable `DOUBLE` per label; a non-time dimension is a required `INT32`
+  1-based index; **all the time dimensions of a file are one column, `datetime`**, a required
+  `TIMESTAMP(isAdjustedToUTC=false, MICROS)` holding the start of the row's innermost period,
+  placed where the first time dimension is declared, and a reserved name (no dimension or label
+  may be called `datetime`, in any case, whether the file has a time dimension or not); the
+  timestamps come from the binary subsystem's calendar code (`TimeProperties::add_offset_from_int`,
+  `position_in_parent`, `BinaryMetadata`'s time validation, reached through an internal
+  `BinaryMetadata` built by `calendar_of`), run once at open into a table of every combination of
+  the time indices (8 bytes each to read, 16 to write, refused above 2^27, marked `ponytail:`), from which the row of
+  a cell is computed; a reader builds it only after the footer's columns, row groups and row count
+  (within an eighth of the declared cells) fit the metadata, since a 7 kB forgery declaring 2^27
+  hours otherwise cost 4.7 s and 2.8 GiB to refuse; the public API is unchanged by the single column: metadata declares every
+  time dimension and `read`/`write` take an index for each; real nulls (NaN in the API); its own `ParquetMetadata` (file description, per-dimension description and
   frequency, per-label unit and description), not `BinaryMetadata`; paths extensionless, UTF-8;
   modes `'r'` and `'w'` only; writes in increasing cell order with one row group in memory; reads
   random access, with page CRCs verified; no C API and no binding; `open_file(path, 'r')` accepts
   only files `ParquetFile` wrote: `created_by`, the `quiver` key, and then the footer schema
-  against that key (column names, physical types, a nullable `DOUBLE` per label, row count, row
-  groups no larger than the writer makes), because `read` decodes on the strength of it — a
+  against that key (column names, physical types, required dimension and `datetime` columns, a
+  nullable `DOUBLE` per label, row count — the cells that exist —, row groups no larger than the
+  writer makes), because `read` decodes on the strength of it — a
   look-alike with a string column crashed `read`, and one 30M-row group of nulls in 157 KB cost
   529 MB. Arrow decodes a whole footer before any of that, so its Thrift limits follow the file
   size (strings: the file size; lists: `size / 64 + 16`, where the least a column was seen to
   take is 340 bytes); no crafted footer was built to test them. `initial_datetime` must be a
-  whole second in years 0001 to 9999, since it is stored as ISO text, and the product of the
+  whole second in years 0001 to 9999, since it is stored as ISO text, the outermost time dimension
+  must end by the year 9999 (a 40,000-year file wrote wrapped, unsorted timestamps), and the product of the
   dimension sizes must fit an int64. Everything in the metadata is in the file three ways: column names, Arrow field metadata
-  (`role`, `unit`, `description`, `frequency`, via the stored `ARROW:schema`), and the footer keys
-  `description`, `layout` (an English paragraph: what a cell, a label and each time column are,
-  what `initial_datetime` and the padded rows mean, the filter that drops them, and the DuckDB
-  query for the `quiver` key — written after an agent given only the files had to guess those) and
-  `quiver` (JSON, which is what reopening reads). Format: version 2.6, data pages V2, page CRCs, page index, statistics, `sorting_columns`,
+  (`role`, `unit`, `description`, `frequency`, via the stored `ARROW:schema`; `datetime` has role
+  `time`, the innermost frequency and a generated description naming the time dimensions), and
+  the footer keys `description`, `layout` (an English paragraph: what a cell and a label are, how
+  the time dimensions listed in the JSON are combined in `datetime`, `date_trunc` for the outer
+  periods and the formula for a week, what `initial_datetime` means, why the row count is not a product, the sort order, and
+  the DuckDB query for the `quiver` key — written after an agent given only the files had to guess
+  those, and assembled per file: no time sentences without a time dimension, and a warning when
+  the file is not sorted by `datetime`) and `quiver` (JSON, which is what reopening reads; it lists every dimension, time ones
+  included, each with the `column` it is in, and has `"time_column": "datetime"`). Format: version 2.6, data pages V2, page CRCs, page index, statistics, `sorting_columns`,
   Zstandard. Encodings were measured (table in `docs/parquet_files.md`): `DELTA_BINARY_PACKED` for
   the dimension columns; `PLAIN` for the values, because `BYTE_STREAM_SPLIT` is 4% to 13% smaller
   on full-precision values but 26% to 72% larger on values that repeat, and a dictionary is the
   reverse and slower to write. **A calendar cell that does not exist** (day 30 of February when
-  the day dimension has 31) is still a row, since the file is dense: its inner time column is
-  null, its values are null, and `read`/`write` refuse it, as `BinaryFile` does — open, for the
-  maintainer. Measured in a Release build on the development machine (table in the doc): 86 to
-  134 MB/s of values written and 270 to 420 MB/s read in file order at 20 labels, a 561 MB payload
-  written and read back within an 82 MB peak working set, about 2 million rows per second with a
-  single label (the per-row calendar and builder cost), and about 5 MB/s in a Debug build.
+  the day dimension has 31) **is not a row**, decided by the maintainer: the row count is the
+  number of cells that exist, not the product of the sizes, `datetime` is never null, and
+  `read`/`write` refuse such a cell, as `BinaryFile` does. (The first version kept the file dense,
+  one timestamp column per time dimension and a padding row with null time for such a cell.)
+  **Rows are in declared dimension order, and `sorting_columns` never claims more than is true**:
+  every dimension column when the time dimensions are declared next to each other, only the
+  columns before `datetime` when a plain dimension sits between two of them (`datetime` restarts
+  for each of its values). Measured in a Release build on the development machine (table in the
+  doc), on a day the machine was busy: 46 to 174 MB/s of values written and 132 to 449 MB/s read
+  in file order at 20 labels, a 561 MB payload written and read back within an 82 MB peak working
+  set, 1.8 to 3.1 million rows per second written with a single label (1.1 to 1.6 before the
+  calendar table, timed alongside), and about 5 MB/s in a Debug build (not repeated on this
+  layout).
   `libquiver.dll` with Arrow linked is 13.2 MB in Release and 62 MB in Debug. pyarrow 27.0.0,
-  DuckDB 2.0.1 and polars 2.2.0 read the files with every value, null and timestamp equal to an
-  independent model of the calendar; that check was run by hand and is in no suite or CI job.
+  DuckDB 2.0.1 and polars 2.2.0 read the files with every row, value, null and timestamp equal to
+  an independent model of the calendar (plain, nested, four time dimensions, weekly, and a plain
+  dimension between two time dimensions); that check was run by hand and is in no suite or CI job.
   Known limits: Parquet2.jl 0.2.37 does not read the files (no `DELTA_BINARY_PACKED`);
   a file with very many labels gets small row groups (`2^23 / labels` rows) and a column chunk per
   label per group, and the footer grows with both: measured about 635 bytes per label plus about
@@ -984,7 +1005,9 @@ Element().set("label", "Item 1").set("value", 42).set("tags", {"a", "b"})
 in increasing cell order (skipped cells are nulls), random-access `read(dims)`, `get_metadata()`,
 `get_file_path()`, `close()`. `ParquetMetadata` holds the file description, the dimensions (name,
 size, description, optional `TimeFrequency`), the labels (name, unit, description) and the initial
-datetime. Not bound to the C API or any binding yet — the one current exception to "all public
+datetime. `dims` takes a 1-based index for every dimension; in the file the time dimensions are one
+`datetime` column and only calendar cells that exist are rows, so `read`/`write` refuse an index
+past the end of its period (Pattern 1) and `datetime` is a reserved name. Not bound to the C API or any binding yet — the one current exception to "all public
 C++ methods are bound", by decision (see Design Decisions). User documentation:
 `docs/parquet_files.md`; internals: `src/AGENTS.md` ("Parquet Files").
 

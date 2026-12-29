@@ -32,30 +32,59 @@ const std::string DESCRIPTION_KEY = "description";
 const std::string LAYOUT_KEY = "layout";
 const std::string FORMAT_NAME = "quiver parquet file";
 constexpr int FORMAT_VERSION = 1;
-const std::string LAYOUT_TEXT =
-    "One row per cell (a cell is one combination of the dimension values), and every cell is a row, so the row "
-    "count is the product of the dimension sizes. The columns are the dimensions, in order, then one DOUBLE "
-    "column per label (a label is a value column: one series). Column names are the names as given and may need "
-    "quoting in SQL. Rows are sorted by the dimension columns, the first one outermost. A dimension column holds "
-    "a 1-based index. A time dimension column holds instead a timestamp without time zone (wall-clock time as the "
-    "author meant it): the start of the period the row is in, which lasts one unit of the column's frequency. The "
-    "innermost time column is therefore the row's own time, and the outer ones are the periods around it, for "
-    "grouping and filtering. Years and months are calendar periods; a week is seven days counted from the day of "
-    "initial_datetime. initial_datetime (in the 'quiver' key) only anchors the calendar: the first period of the "
-    "outermost time dimension is the one that contains it, and rows of that period before it are ordinary rows. "
-    "The size of a time dimension nested in another is the most its parent's period can hold (31 days or 744 "
-    "hours in a month), so a shorter period is padded: on a row whose calendar position does not exist (such as "
-    "day 31 of a 30-day month) that time column and the ones nested in it are null, and so is every label. WHERE "
-    "<innermost time column> IS NOT NULL drops those rows. A null in a label column is a missing value (never "
-    "written); NaN is never written. Each column's unit and description are in its field metadata (Arrow schema) "
-    "and, with the dimension sizes, in the 'quiver' key, a JSON document. In DuckDB: SELECT decode(value) FROM "
-    "parquet_kv_metadata('<file>') WHERE decode(key) = 'quiver'.";
+// The one column all the time dimensions of a file share. Reserved: no dimension or label can have this name.
+const std::string TIME_COLUMN = "datetime";
+// The layout footer text, for a reader with nothing but the file. LAYOUT_TIME is left out of a file with no time
+// dimension, and LAYOUT_UNSORTED is added to one whose time column is not sorted (see sorted_columns).
+const std::string LAYOUT_HEAD =
+    "One row per cell. A cell is one combination of the dimension values, and the dimensions are listed in order, "
+    "with their sizes and the column each is in, in the 'quiver' key (a JSON document). A dimension without a "
+    "frequency is a column of its own that holds a 1-based index; it has no duration and no calendar meaning in "
+    "this file, wherever it is listed. ";
+const std::string LAYOUT_TIME =
+    "The dimensions with a frequency are the time dimensions, each nested in the time dimension before it (such as "
+    "hours in months in years), and they have no column of their own: together they are the one column 'datetime', "
+    "which stands where the first of them is listed. 'datetime' is a timestamp without time zone, to be read as "
+    "written and not localized: this calendar has no daylight-saving shifts and every day has 24 hours. It is the "
+    "start of the row's period of the innermost time dimension, a period that lasts one unit of that dimension's "
+    "frequency, and it is never null. The period of an outer yearly, monthly, daily or hourly dimension is "
+    "date_trunc of it, as in date_trunc('month', datetime), for grouping and filtering. A weekly dimension is not "
+    "the calendar week and date_trunc('week', datetime) is not its period: a week is seven days counted from the "
+    "day of initial_datetime, so its index is floor((date of datetime - date of initial_datetime) / 7 days) + 1. "
+    "The index of any other time dimension is the position of its period inside the outer one (hour 1 to 744 of "
+    "the month), and for the outermost it counts from the period that contains initial_datetime. initial_datetime "
+    "(in the 'quiver' key) is as the author gave it and only anchors the calendar: the first period is the whole "
+    "period that contains it, and the rows of that period before initial_datetime are ordinary rows, their values "
+    "written by the author like any other. There is a row for every combination that exists on the calendar and "
+    "for no other, whether it has values or not, so the row count is not the product of the dimension sizes: the "
+    "size of a nested time dimension is at most what its parent's period can hold (up to 31 days or 744 hours in a "
+    "month); a period shorter than the size has fewer rows, and one longer than the size stops at the size. ";
+const std::string LAYOUT_ORDER =
+    "After the dimension columns comes one DOUBLE column per label (a label is a value column: one series). Rows "
+    "are in dimension order, the first dimension outermost, and the sorting_columns of the row groups name the "
+    "columns that order sorts. ";
+const std::string LAYOUT_UNSORTED =
+    "In this file a dimension without a frequency is listed between two time dimensions, so 'datetime' restarts "
+    "for each of its values and goes back and forth through the file: the rows are not sorted by 'datetime', and "
+    "must be sorted before their order is relied on. ";
+const std::string LAYOUT_TAIL =
+    "Column names are the names as given and may need quoting in SQL. A null in a value column means the cell has "
+    "no value: the author skipped it or gave NaN. The file holds no NaN, so null is the only mark of a missing "
+    "value, and no dimension column is null. Each column's unit and description are in its field metadata (Arrow "
+    "schema) and in the 'quiver' key, and the file's description, if it has one, is in the 'description' key. In "
+    "DuckDB: SELECT decode(value) FROM parquet_kv_metadata('<file>') WHERE decode(key) = 'quiver'.";
 
 // A writer holds one row group in memory, and a reader decodes one: 64 MiB of values, at most 2^20 rows.
 constexpr int64_t MAX_GROUP_VALUES = int64_t{1} << 23;
 constexpr int64_t MAX_GROUP_ROWS = int64_t{1} << 20;
 constexpr int64_t MAX_BATCH_VALUES = int64_t{1} << 18;
 constexpr int64_t MAX_BATCH_ROWS = int64_t{1} << 13;
+// ponytail: opening a file builds a table of every combination of the time indices (Impl's time_rank, and for a
+// writer timestamps), so that the row of a cell is computed and not searched. This is the ceiling: 8 bytes each to
+// read, 1 GiB, and 16 to write, 2 GiB.
+// A calendar that ends by the year 9999 (see validate) stays under it: 9999 years of hours are 2^26.4.
+// A file with more would need the calendar computed per row again, or a table per time dimension.
+constexpr int64_t MAX_TIME_CELLS = int64_t{1} << 27;
 
 const double NaN = std::numeric_limits<double>::quiet_NaN();
 
@@ -110,6 +139,13 @@ void validate(const ParquetMetadata& metadata) {
         std::transform(lower.begin(), lower.end(), lower.begin(), [](char c) {
             return c >= 'A' && c <= 'Z' ? static_cast<char>(c - 'A' + 'a') : c;
         });
+        if (lower == TIME_COLUMN) {
+            cannot(
+                operation,
+                "the name '" + name + "' is reserved: '" + TIME_COLUMN +
+                    "' is the column that holds the time dimensions"
+            );
+        }
         if (!names.insert(std::move(lower)).second) {
             cannot(
                 operation,
@@ -122,6 +158,7 @@ void validate(const ParquetMetadata& metadata) {
 
     bool has_time = false;
     int64_t cells = 1;
+    int64_t time_cells = 1;
     for (const auto& dimension : metadata.dimensions) {
         add_name(dimension.name, "dimension");
         if (dimension.size < 1 || dimension.size > std::numeric_limits<int32_t>::max()) {
@@ -135,7 +172,17 @@ void validate(const ParquetMetadata& metadata) {
             cannot(operation, "the dimensions hold more cells than a file can have");
         }
         cells *= dimension.size;
-        has_time = has_time || dimension.frequency.has_value();
+        if (dimension.frequency) {
+            has_time = true;
+            time_cells *= dimension.size;
+        }
+    }
+    if (time_cells > MAX_TIME_CELLS) {
+        cannot(
+            operation,
+            "the time dimensions hold " + std::to_string(time_cells) + " cells; the most a file can have is " +
+                std::to_string(MAX_TIME_CELLS)
+        );
     }
     if (metadata.labels.empty()) {
         cannot(operation, "at least one label is required");
@@ -157,6 +204,43 @@ void validate(const ParquetMetadata& metadata) {
     } catch (const std::exception& e) {
         cannot(operation, std::string("invalid time dimensions: ") + e.what());
     }
+    // The outermost time dimension is the one whose size no calendar rule bounds, and past the year 9999 the
+    // timestamps are no longer dates a reader takes (std::chrono's years wrap around soon after)
+    const auto outermost =
+        std::ranges::find_if(metadata.dimensions, [](const auto& d) { return d.frequency.has_value(); });
+    if (outermost != metadata.dimensions.end()) {
+        const auto day = chrono::floor<chrono::days>(*metadata.initial_datetime);
+        const chrono::year_month_day date{day};
+        const int64_t days = day.time_since_epoch().count();
+        const int64_t hour = chrono::floor<chrono::hours>(*metadata.initial_datetime - day).count();
+        const int64_t last_day = chrono::sys_days{chrono::year{9999} / 12 / 31}.time_since_epoch().count();
+        const int64_t size = outermost->size;
+        bool ends_late = false;
+        switch (*outermost->frequency) {
+        case TimeFrequency::Yearly:
+            ends_late = static_cast<int>(date.year()) + size > 10000;
+            break;
+        case TimeFrequency::Monthly:
+            ends_late = static_cast<int>(date.year()) * 12 + static_cast<unsigned>(date.month()) - 1 + size > 120000;
+            break;
+        case TimeFrequency::Weekly:
+            ends_late = days + size * 7 > last_day + 1;
+            break;
+        case TimeFrequency::Daily:
+            ends_late = days + size > last_day + 1;
+            break;
+        case TimeFrequency::Hourly:
+            ends_late = days * 24 + hour + size > (last_day + 1) * 24;
+            break;
+        }
+        if (ends_late) {
+            cannot(
+                operation,
+                "dimension '" + outermost->name + "' has size " + std::to_string(size) +
+                    ", which from initial_datetime ends after the year 9999"
+            );
+        }
+    }
 }
 
 void set_if_present(Json& json, const std::string& key, const std::string& value) {
@@ -173,11 +257,15 @@ std::string to_json(const ParquetMetadata& metadata) {
     if (metadata.initial_datetime) {
         json["initial_datetime"] = datetime::format_utc(*metadata.initial_datetime);
     }
+    if (std::ranges::any_of(metadata.dimensions, [](const auto& d) { return d.frequency.has_value(); })) {
+        json["time_column"] = TIME_COLUMN;  // for a reader: where the dimensions with a frequency are
+    }
     json["dimensions"] = Json::array();
     for (const auto& dimension : metadata.dimensions) {
         Json entry;
         entry["name"] = dimension.name;
         entry["size"] = dimension.size;
+        entry["column"] = dimension.frequency ? TIME_COLUMN : dimension.name;
         if (dimension.frequency) {
             entry["frequency"] = frequency_to_string(*dimension.frequency);
         }
@@ -239,25 +327,70 @@ std::shared_ptr<arrow::Field> with_metadata(
     return field->WithMetadata(std::move(key_values));
 }
 
+// The dimension columns in file order: a dimension without a frequency, or, where the first time dimension is
+// declared, nullptr for the one time column.
+std::vector<const ParquetDimension*> dimension_columns(const ParquetMetadata& metadata) {
+    std::vector<const ParquetDimension*> columns;
+    bool has_time = false;
+    for (const auto& dimension : metadata.dimensions) {
+        if (!dimension.frequency) {
+            columns.push_back(&dimension);
+        } else if (!has_time) {
+            columns.push_back(nullptr);
+            has_time = true;
+        }
+    }
+    return columns;
+}
+
+// How many of the dimension columns the rows are sorted by. Rows are in dimension order and the time column grows
+// with the time dimensions taken together, so a dimension declared between two time dimensions breaks the order
+// from the time column on: the innermost time restarts for each of its values.
+size_t sorted_columns(const ParquetMetadata& metadata) {
+    size_t before_time = 0;
+    bool has_time = false;
+    bool after_time = false;  // a dimension without a frequency follows a time dimension
+    for (const auto& dimension : metadata.dimensions) {
+        if (!dimension.frequency) {
+            before_time += has_time ? 0 : 1;
+            after_time = has_time;
+        } else if (after_time) {
+            return before_time;
+        } else {
+            has_time = true;
+        }
+    }
+    return dimension_columns(metadata).size();
+}
+
 // What a generic reader sees: the column names and types, and every description and unit as field metadata
 std::shared_ptr<arrow::Schema> arrow_schema(const ParquetMetadata& metadata) {
-    arrow::FieldVector fields;
-    bool outermost_time = true;
+    // The time column stands for every time dimension, so its description names them
+    std::string frequency;
+    std::string time_description;
     for (const auto& dimension : metadata.dimensions) {
-        std::shared_ptr<arrow::Field> field;
-        std::string frequency;
         if (dimension.frequency) {
-            // Only an inner time dimension has calendar cells that do not exist, which are nulls
-            field = arrow::field(dimension.name, arrow::timestamp(arrow::TimeUnit::MICRO), !outermost_time);
             frequency = frequency_to_string(*dimension.frequency);
-            outermost_time = false;
-        } else {
-            field = arrow::field(dimension.name, arrow::int32(), false);
+            time_description += (time_description.empty() ? "" : "; ") + dimension.name + " (" + frequency + ")" +
+                                (dimension.description.empty() ? "" : ": " + dimension.description);
         }
-        fields.push_back(with_metadata(
-            std::move(field),
-            {{"role", "dimension"}, {"frequency", frequency}, {"description", dimension.description}}
-        ));
+    }
+    time_description = "The start of the row's " + frequency +
+                       " period. It combines the time dimensions, outermost first: " + time_description;
+
+    arrow::FieldVector fields;
+    for (const auto* dimension : dimension_columns(metadata)) {
+        if (dimension) {
+            fields.push_back(with_metadata(
+                arrow::field(dimension->name, arrow::int32(), false),
+                {{"role", "dimension"}, {"description", dimension->description}}
+            ));
+        } else {
+            fields.push_back(with_metadata(
+                arrow::field(TIME_COLUMN, arrow::timestamp(arrow::TimeUnit::MICRO), false),
+                {{"role", "time"}, {"frequency", frequency}, {"description", time_description}}
+            ));
+        }
     }
     for (const auto& label : metadata.labels) {
         fields.push_back(with_metadata(
@@ -270,7 +403,11 @@ std::shared_ptr<arrow::Schema> arrow_schema(const ParquetMetadata& metadata) {
     if (!metadata.description.empty()) {
         key_values->Append(DESCRIPTION_KEY, metadata.description);
     }
-    key_values->Append(LAYOUT_KEY, LAYOUT_TEXT);
+    key_values->Append(
+        LAYOUT_KEY,
+        LAYOUT_HEAD + (frequency.empty() ? "" : LAYOUT_TIME) + LAYOUT_ORDER +
+            (sorted_columns(metadata) < dimension_columns(metadata).size() ? LAYOUT_UNSORTED : "") + LAYOUT_TAIL
+    );
     key_values->Append(METADATA_KEY, to_json(metadata));
     return arrow::schema(std::move(fields), std::move(key_values));
 }
@@ -290,9 +427,11 @@ std::shared_ptr<pq::WriterProperties> writer_properties(const ParquetMetadata& m
         ->enable_write_page_index()
         ->enable_page_checksum()
         ->max_row_group_length(max_group_rows(metadata.labels.size()));
+    for (const auto* dimension : dimension_columns(metadata)) {
+        builder.encoding(dimension ? dimension->name : TIME_COLUMN, pq::Encoding::DELTA_BINARY_PACKED);
+    }
     std::vector<pq::SortingColumn> sorting;
-    for (size_t i = 0; i < metadata.dimensions.size(); ++i) {
-        builder.encoding(metadata.dimensions[i].name, pq::Encoding::DELTA_BINARY_PACKED);
+    for (size_t i = 0; i < sorted_columns(metadata); ++i) {
         sorting.push_back({static_cast<int32_t>(i), false, false});
     }
     builder.set_sorting_columns(std::move(sorting));
@@ -306,8 +445,18 @@ struct ParquetFile::Impl {
     std::string path;       // with the extension
     char mode;
     ParquetMetadata metadata;
-    BinaryMetadata calendar;
-    int64_t cells = 1;
+    int64_t cells = 1;        // every combination of the dimension values, whether it exists on the calendar or not
+    int64_t plain_cells = 1;  // the same over the dimensions without a frequency
+    int64_t time_cells = 1;   // and over the time dimensions
+    int64_t rows = 0;
+    // A time cell is one combination of the time indices, numbered with the first time dimension outermost.
+    // time_rank[t] is how many of the time cells before t exist on the calendar, and one more entry closes it, so
+    // the time cells [a, b) hold time_rank[b] - time_rank[a] that exist. A file with no time dimension has one
+    // time cell. For a writer, timestamps holds, for the ones that exist, the start of the innermost period in
+    // microseconds since the epoch.
+    std::vector<int64_t> time_rank;
+    std::vector<int64_t> timestamps;
+    int64_t existing_time_cells = 0;
     bool open = true;
 
     // Mode 'w'
@@ -317,6 +466,7 @@ struct ParquetFile::Impl {
     std::vector<std::unique_ptr<arrow::ArrayBuilder>> builders;  // one per column, holding the rows not yet written
     int64_t batch_rows = 0;
     int64_t next_cell = 0;
+    std::vector<int64_t> row_indices;  // of the row being appended; kept to save an allocation per row
 
     // Mode 'r'
     std::unique_ptr<pq::ParquetFileReader> reader;
@@ -327,44 +477,94 @@ struct ParquetFile::Impl {
     void set_metadata(ParquetMetadata value) {
         validate(value);
         metadata = std::move(value);
-        calendar = calendar_of(metadata);
         for (const auto& dimension : metadata.dimensions) {
             cells *= dimension.size;
+            (dimension.frequency ? time_cells : plain_cells) *= dimension.size;
         }
     }
 
-    // What the dimension columns hold on the row of `cell`: the 1-based index, or for a time dimension the
-    // start of its period in microseconds since the epoch. nullopt is a calendar cell that does not exist: a
-    // position past the real length of the parent's period, and everything nested inside it.
-    std::vector<std::optional<int64_t>> dimension_values(int64_t cell) const {
-        std::vector<std::optional<int64_t>> values;
-        int64_t stride = cells;
-        auto datetime = calendar.initial_datetime;
-        bool exists = true;
-        for (size_t i = 0; i < calendar.dimensions.size(); ++i) {
-            const auto& dimension = calendar.dimensions[i];
-            stride /= dimension.size;
-            const int64_t index = cell / stride % dimension.size + 1;
-            if (!dimension.time) {
-                values.emplace_back(index);
+    // Walks the calendar. Apart from set_metadata because it costs time and memory by the sizes the metadata
+    // declares, which open_reader first holds against the file (see there).
+    void build_time_table() {
+        const auto calendar = calendar_of(metadata);
+        time_rank.reserve(time_cells + 1);
+        if (mode == 'w') {
+            timestamps.reserve(time_cells);
+        }
+        add_time_cells(calendar, 0, calendar.initial_datetime, time_cells);
+        time_rank.push_back(existing_time_cells);
+        rows = existing_time_cells * plain_cells;
+    }
+
+    // Appends to time_rank and timestamps the `span` time cells that share the time indices before dimension
+    // `from`; `datetime` is the start of the period those indices name. A position past the real length of the
+    // parent's period is a calendar cell that does not exist, and so is everything nested in it.
+    void add_time_cells(
+        const BinaryMetadata& calendar,
+        size_t from,
+        chrono::system_clock::time_point datetime,
+        int64_t span
+    ) {
+        while (from < calendar.dimensions.size() && !calendar.dimensions[from].time) {
+            ++from;
+        }
+        if (from == calendar.dimensions.size()) {
+            time_rank.push_back(existing_time_cells++);
+            if (mode == 'w') {
+                timestamps.push_back(chrono::duration_cast<chrono::microseconds>(datetime.time_since_epoch()).count());
+            }
+            return;
+        }
+        const auto& dimension = calendar.dimensions[from];
+        span /= dimension.size;
+        for (int64_t index = 1; index <= dimension.size; ++index) {
+            const auto start = dimension.time->add_offset_from_int(datetime, index);
+            if (dimension.time->parent_dimension_index == -1 || position_in_parent(calendar, from, start) == index) {
+                add_time_cells(calendar, from + 1, start, span);
+            } else {
+                time_rank.insert(time_rank.end(), span, existing_time_cells);
+            }
+        }
+    }
+
+    struct Location {
+        int64_t row = 0;
+        int64_t time_cell = 0;
+        int missing = -1;  // the time dimension whose index names a calendar cell that does not exist, if any
+    };
+
+    // Where the cell with these 0-based indices is. Whether a cell exists depends on its time indices only, so
+    // the rows before it are counted from time_rank, one step per dimension.
+    Location locate(const std::vector<int64_t>& indices) const {
+        Location at;
+        int64_t span = time_cells;      // the time cells that share the time indices so far
+        int64_t repeats = plain_cells;  // the rows of each of them that share the other indices so far
+        for (size_t i = 0; i < indices.size(); ++i) {
+            const auto& dimension = metadata.dimensions[i];
+            if (!dimension.frequency) {
+                repeats /= dimension.size;
+                at.row += indices[i] * repeats * (time_rank[at.time_cell + span] - time_rank[at.time_cell]);
                 continue;
             }
-            if (exists) {
-                datetime = dimension.time->add_offset_from_int(datetime, index);
-                exists =
-                    dimension.time->parent_dimension_index == -1 || position_in_parent(calendar, i, datetime) == index;
-            }
-            if (exists) {
-                values.emplace_back(chrono::duration_cast<chrono::microseconds>(datetime.time_since_epoch()).count());
-            } else {
-                values.emplace_back(std::nullopt);
+            span /= dimension.size;
+            const int64_t first = at.time_cell;
+            at.time_cell += indices[i] * span;
+            at.row += (time_rank[at.time_cell] - time_rank[first]) * repeats;
+            if (time_rank[at.time_cell + span] == time_rank[at.time_cell]) {
+                at.missing = static_cast<int>(i);
+                return at;
             }
         }
-        return values;
+        return at;
     }
 
-    // The row of the cell `dims` names
-    int64_t cell_of(const std::unordered_map<std::string, int64_t>& dims, const std::string& operation) const {
+    struct Cell {
+        int64_t cell;  // among every combination of the dimension values: the order writes must follow
+        int64_t row;
+    };
+
+    // The cell `dims` names
+    Cell cell_of(const std::unordered_map<std::string, int64_t>& dims, const std::string& operation) const {
         const char other = operation == "read" ? 'w' : 'r';
         if (!open) {
             cannot(operation, "'" + path + "' is closed");
@@ -380,6 +580,7 @@ struct ParquetFile::Impl {
             );
         }
         int64_t cell = 0;
+        std::vector<int64_t> indices;  // 0-based
         for (const auto& dimension : metadata.dimensions) {
             const auto it = dims.find(dimension.name);
             if (it == dims.end()) {
@@ -393,19 +594,18 @@ struct ParquetFile::Impl {
                 );
             }
             cell = cell * dimension.size + it->second - 1;
+            indices.push_back(it->second - 1);
         }
-        const auto values = dimension_values(cell);
-        for (size_t i = 0; i < values.size(); ++i) {
-            if (!values[i]) {
-                const auto& dimension = metadata.dimensions[i];
-                cannot(
-                    operation,
-                    "dimension '" + dimension.name + "' value " + std::to_string(dims.at(dimension.name)) +
-                        " names a calendar cell that does not exist: it is past the end of the period it is in"
-                );
-            }
+        const auto at = locate(indices);
+        if (at.missing != -1) {
+            const auto& dimension = metadata.dimensions[at.missing];
+            cannot(
+                operation,
+                "dimension '" + dimension.name + "' value " + std::to_string(indices[at.missing] + 1) +
+                    " names a calendar cell that does not exist: it is past the end of the period it is in"
+            );
         }
-        return cell;
+        return {cell, at.row};
     }
 
     void open_writer() {
@@ -435,22 +635,30 @@ struct ParquetFile::Impl {
         batch_rows = std::clamp<int64_t>(MAX_BATCH_VALUES / schema->num_fields(), 1, MAX_BATCH_ROWS);
     }
 
-    // data is one value per label, or null for a cell nobody wrote
+    // data is one value per label, or null for a cell nobody wrote. A calendar cell that does not exist is no row.
     void append_row(int64_t cell, const double* data) {
-        const auto values = dimension_values(cell);
-        const size_t n_dimensions = values.size();
-        for (size_t i = 0; i < n_dimensions; ++i) {
-            if (!values[i]) {
-                check(builders[i]->AppendNull(), "write", path);
-            } else if (metadata.dimensions[i].frequency) {
-                check(static_cast<arrow::TimestampBuilder&>(*builders[i]).Append(*values[i]), "write", path);
-            } else {
-                const auto index = static_cast<int32_t>(*values[i]);
-                check(static_cast<arrow::Int32Builder&>(*builders[i]).Append(index), "write", path);
+        row_indices.resize(metadata.dimensions.size());
+        for (size_t i = row_indices.size(); i-- > 0; cell /= metadata.dimensions[i].size) {
+            row_indices[i] = cell % metadata.dimensions[i].size;
+        }
+        const auto at = locate(row_indices);
+        if (at.missing != -1) {
+            return;
+        }
+        size_t column = 0;
+        bool has_time = false;
+        for (size_t i = 0; i < row_indices.size(); ++i) {
+            if (!metadata.dimensions[i].frequency) {
+                const auto index = static_cast<int32_t>(row_indices[i] + 1);
+                check(static_cast<arrow::Int32Builder&>(*builders[column++]).Append(index), "write", path);
+            } else if (!has_time) {
+                const int64_t timestamp = timestamps[time_rank[at.time_cell]];
+                check(static_cast<arrow::TimestampBuilder&>(*builders[column++]).Append(timestamp), "write", path);
+                has_time = true;
             }
         }
         for (size_t i = 0; i < metadata.labels.size(); ++i) {
-            auto& builder = static_cast<arrow::DoubleBuilder&>(*builders[n_dimensions + i]);
+            auto& builder = static_cast<arrow::DoubleBuilder&>(*builders[column + i]);
             check(!data || std::isnan(data[i]) ? builder.AppendNull() : builder.Append(data[i]), "write", path);
         }
         if (builders[0]->length() == batch_rows) {
@@ -460,15 +668,15 @@ struct ParquetFile::Impl {
 
     // Hands the buffered rows to Arrow, which starts a new row group whenever the current one is full
     void flush() {
-        const int64_t rows = builders[0]->length();
-        if (rows == 0) {
+        const int64_t batch = builders[0]->length();
+        if (batch == 0) {
             return;
         }
         arrow::ArrayVector columns;
         for (auto& builder : builders) {
             columns.push_back(value_of(builder->Finish(), "write", path));
         }
-        check(writer->WriteRecordBatch(*arrow::RecordBatch::Make(schema, rows, std::move(columns))), "write", path);
+        check(writer->WriteRecordBatch(*arrow::RecordBatch::Make(schema, batch, std::move(columns))), "write", path);
     }
 
     void write_nulls_until(int64_t cell) {
@@ -505,31 +713,39 @@ struct ParquetFile::Impl {
         } catch (const std::exception& e) {
             cannot("open_file", not_quiver + "its '" + METADATA_KEY + "' metadata is invalid: " + e.what());
         }
-        // read() relies on all of this: the row of a cell, a DOUBLE with nulls per label, a bounded row group
-        const size_t n_dimensions = metadata.dimensions.size();
+        // read() relies on all of this: the row of a cell, a DOUBLE with nulls per label, a bounded row group.
+        // The time table comes last, and only for a file with about the rows its metadata declares: nothing in a
+        // footer is checksummed, and the table of a few bytes of JSON that declare 60 million hours takes seconds
+        // and half a gigabyte to build. The calendar drops less than one cell in eight (28 days of 31 is the most).
+        const auto dimensions = dimension_columns(metadata);
+        const size_t n_dimensions = dimensions.size();
         const auto n_columns = static_cast<int>(n_dimensions + metadata.labels.size());
         const auto& columns = *footer->schema();
-        bool matches = footer->num_rows() == cells && columns.num_columns() == n_columns &&
-                       columns.group_node()->field_count() == n_columns;
+        bool matches = footer->num_rows() <= cells && footer->num_rows() >= cells - cells / 8 &&
+                       columns.num_columns() == n_columns && columns.group_node()->field_count() == n_columns;
         for (size_t i = 0; matches && i < static_cast<size_t>(n_columns); ++i) {
             const auto* column = columns.Column(static_cast<int>(i));
             if (i < n_dimensions) {
-                const auto& dimension = metadata.dimensions[i];
-                matches = column->name() == dimension.name &&
-                          column->physical_type() == (dimension.frequency ? pq::Type::INT64 : pq::Type::INT32);
+                const auto* dimension = dimensions[i];
+                matches = column->name() == (dimension ? dimension->name : TIME_COLUMN) &&
+                          column->physical_type() == (dimension ? pq::Type::INT32 : pq::Type::INT64) &&
+                          column->max_definition_level() == 0 && column->max_repetition_level() == 0;
             } else {
                 matches = column->name() == metadata.labels[i - n_dimensions].name &&
                           column->physical_type() == pq::Type::DOUBLE && column->max_definition_level() == 1 &&
                           column->max_repetition_level() == 0;
             }
         }
-        int64_t rows = 0;
+        int64_t group_end = 0;
         for (int group = 0; matches && group < footer->num_row_groups(); ++group) {
             const int64_t group_rows = footer->RowGroup(group)->num_rows();
             matches = group_rows <= max_group_rows(metadata.labels.size());
-            group_ends.push_back(rows += group_rows);
+            group_ends.push_back(group_end += group_rows);
         }
-        if (!matches || rows != cells) {
+        if (matches) {
+            build_time_table();
+        }
+        if (!matches || group_end != rows || footer->num_rows() != rows) {
             cannot("open_file", not_quiver + "its rows and columns are not the ones its metadata describes");
         }
     }
@@ -539,19 +755,20 @@ struct ParquetFile::Impl {
     // order decode each group once. If random reads matter, use the page index to decode one page per column.
     void decode_group(int group) {
         const auto group_reader = reader->RowGroup(group);
-        const int64_t rows = group_reader->metadata()->num_rows();
-        const auto n_dimensions = static_cast<int>(metadata.dimensions.size());
-        cache.assign(rows * metadata.labels.size(), NaN);
-        std::vector<int16_t> defined(rows);
-        std::vector<double> values(rows);
+        const int64_t group_rows = group_reader->metadata()->num_rows();
+        const auto n_dimensions = static_cast<int>(dimension_columns(metadata).size());
+        cache.assign(group_rows * metadata.labels.size(), NaN);
+        std::vector<int16_t> defined(group_rows);
+        std::vector<double> values(group_rows);
         for (size_t label = 0; label < metadata.labels.size(); ++label) {
             const auto column = std::static_pointer_cast<pq::DoubleReader>(
                 group_reader->Column(n_dimensions + static_cast<int>(label))
             );
-            double* out = cache.data() + label * rows;
-            for (int64_t row = 0; row < rows;) {
+            double* out = cache.data() + label * group_rows;
+            for (int64_t row = 0; row < group_rows;) {
                 int64_t n_values = 0;
-                const int64_t n_rows = column->ReadBatch(rows - row, defined.data(), nullptr, values.data(), &n_values);
+                const int64_t n_rows =
+                    column->ReadBatch(group_rows - row, defined.data(), nullptr, values.data(), &n_values);
                 if (n_rows == 0) {
                     throw pq::ParquetException("a column chunk is shorter than its row group");
                 }
@@ -600,6 +817,7 @@ ParquetFile ParquetFile::open_file(
             cannot("open_file", "metadata is required to open a file for writing");
         }
         impl->set_metadata(*metadata);  // validates, before the file is created
+        impl->build_time_table();
         impl->open_writer();
     } else if (mode == 'r') {
         if (metadata) {
@@ -629,7 +847,7 @@ void ParquetFile::close() {
 
 std::vector<double> ParquetFile::read(const std::unordered_map<std::string, int64_t>& dims) {
     auto& impl = *impl_;
-    const int64_t row = impl.cell_of(dims, "read");
+    const int64_t row = impl.cell_of(dims, "read").row;
     const auto group_end = std::upper_bound(impl.group_ends.begin(), impl.group_ends.end(), row);
     const auto group = static_cast<int>(group_end - impl.group_ends.begin());
     if (group != impl.cached_group) {
@@ -651,7 +869,7 @@ std::vector<double> ParquetFile::read(const std::unordered_map<std::string, int6
 
 void ParquetFile::write(const std::vector<double>& data, const std::unordered_map<std::string, int64_t>& dims) {
     auto& impl = *impl_;
-    const int64_t cell = impl.cell_of(dims, "write");
+    const int64_t cell = impl.cell_of(dims, "write").cell;
     if (data.size() != impl.metadata.labels.size()) {
         cannot(
             "write",

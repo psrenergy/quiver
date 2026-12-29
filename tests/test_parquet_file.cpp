@@ -30,8 +30,12 @@ namespace {
 
 const double NaN = std::numeric_limits<double>::quiet_NaN();
 
-int64_t micros(sys_days day, int hour = 0) {
+int64_t micros(sys_days day, int64_t hour = 0) {
     return duration_cast<microseconds>((day + hours{hour}).time_since_epoch()).count();
+}
+
+int64_t days_in(year_month month) {
+    return static_cast<unsigned>((month / last).day());
 }
 
 class ParquetFileTest : public ::testing::Test {
@@ -75,6 +79,14 @@ protected:
             *keep = std::move(reader);
         }
         return table;
+    }
+
+    // A column as one array, whatever the row groups
+    template <typename ArrayType>
+    static std::shared_ptr<ArrayType> column(const std::shared_ptr<arrow::Table>& table, const std::string& name) {
+        return std::static_pointer_cast<ArrayType>(
+            arrow::Concatenate(table->GetColumnByName(name)->chunks()).ValueOrDie()
+        );
     }
 
     template <typename F>
@@ -235,12 +247,12 @@ TEST_F(ParquetFileTest, SeveralRowGroups) {
 }
 
 // ============================================================================
-// Time dimensions
+// Time dimensions: one `datetime` column, and a row only for a calendar cell that exists
 // ============================================================================
 
-TEST_F(ParquetFileTest, TimeDimensionIsATimestampColumn) {
+TEST_F(ParquetFileTest, ASingleTimeDimensionIsTheDatetimeColumn) {
     ParquetMetadata metadata;
-    metadata.dimensions = {{"stage", 14, "", TimeFrequency::Monthly}};
+    metadata.dimensions = {{"stage", 14, "Monthly stage", TimeFrequency::Monthly}};
     metadata.labels = {{"inflow", "m3/s", ""}};
     metadata.initial_datetime = sys_days{2023y / December / 20} + hours{13};  // mid-month: a period starts on the 1st
     {
@@ -249,16 +261,34 @@ TEST_F(ParquetFileTest, TimeDimensionIsATimestampColumn) {
             file.write({static_cast<double>(stage)}, {{"stage", stage}});
         }
     }
-    const auto table = read_with_arrow();
+    std::unique_ptr<parquet::arrow::FileReader> reader;
+    const auto table = read_with_arrow(&reader);
+    EXPECT_EQ(table->schema()->field_names(), (std::vector<std::string>{"datetime", "inflow"}));
     const auto field = table->schema()->field(0);
     EXPECT_TRUE(field->type()->Equals(arrow::timestamp(arrow::TimeUnit::MICRO)));  // no time zone
     EXPECT_FALSE(field->nullable());
+    EXPECT_EQ(field->metadata()->Get("role").ValueOrDie(), "time");
     EXPECT_EQ(field->metadata()->Get("frequency").ValueOrDie(), "monthly");
-    const auto stage = std::static_pointer_cast<arrow::TimestampArray>(table->column(0)->chunk(0));
-    EXPECT_EQ(stage->Value(0), micros(2023y / December / 1));
-    EXPECT_EQ(stage->Value(1), micros(2024y / January / 1));
-    EXPECT_EQ(stage->Value(3), micros(2024y / March / 1));
-    EXPECT_EQ(stage->Value(13), micros(2025y / January / 1));
+    EXPECT_EQ(
+        field->metadata()->Get("description").ValueOrDie(),
+        "The start of the row's monthly period. It combines the time dimensions, outermost first: stage (monthly): "
+        "Monthly stage"
+    );
+    ASSERT_EQ(table->num_rows(), 14);
+    const auto datetime = column<arrow::TimestampArray>(table, "datetime");
+    EXPECT_EQ(datetime->Value(0), micros(2023y / December / 1));
+    EXPECT_EQ(datetime->Value(1), micros(2024y / January / 1));
+    EXPECT_EQ(datetime->Value(3), micros(2024y / March / 1));
+    EXPECT_EQ(datetime->Value(13), micros(2025y / January / 1));
+    // The 'quiver' key still lists the dimension, and says where it is
+    const auto json = reader->parquet_reader()->metadata()->key_value_metadata()->Get("quiver").ValueOrDie();
+    EXPECT_THAT(json, HasSubstr("\"time_column\": \"datetime\""));
+    EXPECT_THAT(json, HasSubstr("\"name\": \"stage\""));
+    EXPECT_THAT(json, HasSubstr("\"column\": \"datetime\""));
+    const auto layout = reader->parquet_reader()->metadata()->key_value_metadata()->Get("layout").ValueOrDie();
+    EXPECT_THAT(layout, HasSubstr("together they are the one column 'datetime'"));
+    EXPECT_THAT(layout, testing::Not(HasSubstr("not sorted by 'datetime'")));
+    EXPECT_THAT(json, HasSubstr("\"frequency\": \"monthly\""));
 
     auto file = ParquetFile::open_file(path, 'r');
     EXPECT_EQ(file.read({{"stage", 14}}), std::vector<double>{14.0});
@@ -283,100 +313,404 @@ TEST_F(ParquetFileTest, NestedTimeDimensionsAndCellsThatDoNotExist) {
     auto file = ParquetFile::open_file(path, 'r');
     EXPECT_EQ(file.read({{"scenario", 1}, {"month", 1}, {"day", 29}}), std::vector<double>{29.0});
     EXPECT_EQ(file.read({{"scenario", 1}, {"month", 2}, {"day", 31}}), std::vector<double>{31.0});
+    EXPECT_EQ(file.read({{"scenario", 2}, {"month", 3}, {"day", 1}}), std::vector<double>{1.0});
     EXPECT_TRUE(std::isnan(file.read({{"scenario", 1}, {"month", 1}, {"day", 1}})[0]));  // before initial_datetime
+    EXPECT_TRUE(std::isnan(file.read({{"scenario", 2}, {"month", 3}, {"day", 30}})[0]));
     expect_error(
         [&] { file.read({{"scenario", 1}, {"month", 1}, {"day", 31}}); },
         "Cannot read: dimension 'day' value 31 names a calendar cell that does not exist"
     );
 
-    // The file is dense: 2 x 3 x 31 rows. A cell that does not exist is a row whose inner timestamp is null.
+    // 2 x (29 + 31 + 30) rows, not 2 x 3 x 31: a cell that does not exist is not a row
     const auto table = read_with_arrow();
-    ASSERT_EQ(table->num_rows(), 186);
+    EXPECT_EQ(table->schema()->field_names(), (std::vector<std::string>{"scenario", "datetime", "price"}));
+    ASSERT_EQ(table->num_rows(), 180);
     EXPECT_FALSE(table->schema()->field(1)->nullable());
-    EXPECT_TRUE(table->schema()->field(2)->nullable());
-    const auto month = std::static_pointer_cast<arrow::TimestampArray>(table->column(1)->chunk(0));
-    const auto day = std::static_pointer_cast<arrow::TimestampArray>(table->column(2)->chunk(0));
-    const auto price = std::static_pointer_cast<arrow::DoubleArray>(table->column(3)->chunk(0));
-    EXPECT_EQ(month->null_count(), 0);
-    EXPECT_EQ(day->null_count(), 2 * (2 + 0 + 1));  // February 30 and 31, April 31, in both scenarios
-    EXPECT_EQ(month->Value(0), micros(2024y / February / 1));
-    EXPECT_EQ(day->Value(0), micros(2024y / February / 1));
-    EXPECT_EQ(day->Value(28), micros(2024y / February / 29));
-    EXPECT_EQ(price->Value(28), 29.0);
-    EXPECT_TRUE(day->IsNull(29));
-    EXPECT_TRUE(day->IsNull(30));
-    EXPECT_EQ(month->Value(30), micros(2024y / February / 1));  // the outer period still names the row
-    EXPECT_EQ(month->Value(31), micros(2024y / March / 1));
-    EXPECT_EQ(day->Value(61), micros(2024y / March / 31));
-    EXPECT_EQ(price->Value(61), 31.0);
-    EXPECT_EQ(day->Value(93 + 62), micros(2024y / April / 1));
-    EXPECT_EQ(price->Value(93 + 62), 1.0);
-    EXPECT_TRUE(day->IsNull(185));
+    EXPECT_EQ(table->schema()->field(1)->metadata()->Get("frequency").ValueOrDie(), "daily");
+    const auto scenario = column<arrow::Int32Array>(table, "scenario");
+    const auto datetime = column<arrow::TimestampArray>(table, "datetime");
+    const auto price = column<arrow::DoubleArray>(table, "price");
+    EXPECT_EQ(datetime->null_count(), 0);
+    for (int row = 0; row < 180; ++row) {
+        EXPECT_EQ(scenario->Value(row), row / 90 + 1);
+        // Consecutive days from February 1: before initial_datetime (the 10th) the rows are ordinary
+        EXPECT_EQ(datetime->Value(row), micros(sys_days{2024y / February / 1} + days{row % 90}));
+    }
+    EXPECT_EQ(price->null_count(), 177);
+    EXPECT_EQ(price->Value(28), 29.0);       // February 29
+    EXPECT_EQ(price->Value(29 + 30), 31.0);  // March 31
+    EXPECT_EQ(price->Value(90 + 60), 1.0);   // April 1, scenario 2
 }
 
-TEST_F(ParquetFileTest, HoursInsideMonthsOfANonLeapYear) {
+// Hours of the month: a short month has fewer rows, and what follows it is where its cell says
+TEST_F(ParquetFileTest, HoursInsideMonthsAcrossFebruary) {
     ParquetMetadata metadata;
-    metadata.dimensions = {{"stage", 2, "", TimeFrequency::Monthly}, {"hour", 744, "", TimeFrequency::Hourly}};
-    metadata.labels = {{"load", "MW", ""}};
+    metadata.dimensions = {{"stage", 3, "", TimeFrequency::Monthly}, {"hour", 744, "", TimeFrequency::Hourly}};
+    metadata.labels = {{"load", "MW", ""}, {"price", "", ""}};
     metadata.initial_datetime = sys_days{2025y / January / 1};
+    const int64_t month_hours[] = {744, 672, 744};
     {
         auto file = ParquetFile::open_file(path, 'w', metadata);
-        file.write({1.0}, {{"stage", 1}, {"hour", 744}});  // January 31, 23:00
-        file.write({2.0}, {{"stage", 2}, {"hour", 672}});  // February 28, 23:00
-        expect_error([&] { file.write({3.0}, {{"stage", 2}, {"hour", 673}}); }, "does not exist");
+        for (int64_t stage = 1; stage <= 3; ++stage) {
+            for (int64_t hour = 1; hour <= month_hours[stage - 1]; ++hour) {
+                file.write({stage * 1000.0 + hour, -1.0 * hour}, {{"stage", stage}, {"hour", hour}});
+            }
+            if (stage == 2) {
+                expect_error(
+                    [&] { file.write({0.0, 0.0}, {{"stage", 2}, {"hour", 673}}); },
+                    "Cannot write: dimension 'hour' value 673 names a calendar cell that does not exist"
+                );
+            }
+        }
     }
+    auto file = ParquetFile::open_file(path, 'r');
+    for (int64_t stage = 3; stage >= 1; --stage) {
+        for (int64_t hour = 1; hour <= month_hours[stage - 1]; ++hour) {
+            ASSERT_EQ(
+                file.read({{"stage", stage}, {"hour", hour}}),
+                (std::vector<double>{stage * 1000.0 + hour, -1.0 * hour})
+            );
+        }
+    }
+    expect_error(
+        [&] { file.read({{"stage", 2}, {"hour", 744}}); },
+        "Cannot read: dimension 'hour' value 744 names a calendar cell that does not exist"
+    );
+
     const auto table = read_with_arrow();
-    const auto hour = std::static_pointer_cast<arrow::TimestampArray>(table->column(1)->chunk(0));
-    EXPECT_EQ(hour->Value(743), micros(2025y / January / 31, 23));
-    EXPECT_EQ(hour->Value(744), micros(2025y / February / 1));
-    EXPECT_EQ(hour->Value(744 + 671), micros(2025y / February / 28, 23));
-    EXPECT_EQ(hour->null_count(), 72);  // the three days February 2025 does not have
+    ASSERT_EQ(table->num_rows(), 744 + 672 + 744);
+    const auto datetime = column<arrow::TimestampArray>(table, "datetime");
+    const auto load = column<arrow::DoubleArray>(table, "load");
+    EXPECT_EQ(datetime->null_count(), 0);
+    EXPECT_EQ(load->null_count(), 0);
+    int64_t row = 0;
+    for (int64_t stage = 1; stage <= 3; ++stage) {
+        for (int64_t hour = 1; hour <= month_hours[stage - 1]; ++hour, ++row) {
+            // No gap in February: the hours of the quarter, one after the other
+            ASSERT_EQ(datetime->Value(row), micros(2025y / January / 1, row));
+            ASSERT_EQ(load->Value(row), stage * 1000.0 + hour);
+        }
+    }
+    EXPECT_EQ(datetime->Value(744 + 672), micros(2025y / March / 1));
 }
 
-TEST_F(ParquetFileTest, DaysInsideYearsAcrossAPlainDimension) {
+TEST_F(ParquetFileTest, HoursInDaysInMonthsInYears) {
     ParquetMetadata metadata;
     metadata.dimensions = {
         {"year", 2, "", TimeFrequency::Yearly},
-        {"scenario", 2, "", {}},
-        {"day", 366, "", TimeFrequency::Daily},
+        {"month", 12, "", TimeFrequency::Monthly},
+        {"day", 31, "", TimeFrequency::Daily},
+        {"hour", 24, "", TimeFrequency::Hourly},
     };
     metadata.labels = {{"value", "", ""}};
     metadata.initial_datetime = sys_days{2023y / June / 15};  // 2023 has 365 days, 2024 has 366
+    const auto value_of = [](int64_t y, int64_t m, int64_t d, int64_t h) {
+        return static_cast<double>(((y * 100 + m) * 100 + d) * 100 + h);
+    };
     {
         auto file = ParquetFile::open_file(path, 'w', metadata);
-        expect_error([&] { file.write({1.0}, {{"year", 1}, {"scenario", 1}, {"day", 366}}); }, "does not exist");
-        file.write({366.0}, {{"year", 2}, {"scenario", 2}, {"day", 366}});
+        for (int64_t y = 1; y <= 2; ++y) {
+            for (int64_t m = 1; m <= 12; ++m) {
+                const int64_t n_days = days_in(year{static_cast<int>(2022 + y)} / month{static_cast<unsigned>(m)});
+                for (int64_t d = 1; d <= n_days; ++d) {
+                    for (int64_t h = 1; h <= 24; ++h) {
+                        file.write({value_of(y, m, d, h)}, {{"year", y}, {"month", m}, {"day", d}, {"hour", h}});
+                    }
+                }
+            }
+        }
     }
+    auto file = ParquetFile::open_file(path, 'r');
+    EXPECT_EQ(
+        file.read({{"year", 1}, {"month", 1}, {"day", 1}, {"hour", 1}}),
+        std::vector<double>{value_of(1, 1, 1, 1)}
+    );
+    EXPECT_EQ(
+        file.read({{"year", 1}, {"month", 3}, {"day", 1}, {"hour", 1}}),
+        std::vector<double>{value_of(1, 3, 1, 1)}
+    );
+    EXPECT_EQ(
+        file.read({{"year", 2}, {"month", 2}, {"day", 29}, {"hour", 24}}),
+        std::vector<double>{value_of(2, 2, 29, 24)}
+    );
+    EXPECT_EQ(
+        file.read({{"year", 2}, {"month", 12}, {"day", 31}, {"hour", 24}}),
+        std::vector<double>{value_of(2, 12, 31, 24)}
+    );
+    expect_error(
+        [&] { file.read({{"year", 1}, {"month", 2}, {"day", 29}, {"hour", 1}}); },
+        "Cannot read: dimension 'day' value 29 names a calendar cell that does not exist"
+    );
+    expect_error(
+        [&] { file.read({{"year", 2}, {"month", 4}, {"day", 31}, {"hour", 5}}); },
+        "Cannot read: dimension 'day' value 31 names a calendar cell that does not exist"
+    );
+
     const auto table = read_with_arrow();
-    ASSERT_EQ(table->num_rows(), 2 * 2 * 366);
-    const auto year = std::static_pointer_cast<arrow::TimestampArray>(table->column(0)->chunk(0));
-    const auto day = std::static_pointer_cast<arrow::TimestampArray>(table->column(2)->chunk(0));
-    const auto value = std::static_pointer_cast<arrow::DoubleArray>(table->column(3)->chunk(0));
-    EXPECT_EQ(day->null_count(), 2);  // day 366 of 2023, in both scenarios
-    EXPECT_EQ(year->Value(0), micros(2023y / January / 1));
-    EXPECT_EQ(day->Value(0), micros(2023y / January / 1));       // before initial_datetime: an ordinary row
-    EXPECT_EQ(day->Value(366 + 59), micros(2023y / March / 1));  // scenario 2, day 60
-    EXPECT_TRUE(day->IsNull(365));
-    EXPECT_EQ(year->Value(2 * 366), micros(2024y / January / 1));
-    EXPECT_EQ(day->Value(2 * 366 + 59), micros(2024y / February / 29));
-    EXPECT_EQ(day->Value(4 * 366 - 1), micros(2024y / December / 31));
-    EXPECT_EQ(value->Value(4 * 366 - 1), 366.0);
-    EXPECT_EQ(value->null_count(), 4 * 366 - 1);
+    EXPECT_EQ(table->schema()->field_names(), (std::vector<std::string>{"datetime", "value"}));
+    EXPECT_EQ(table->schema()->field(0)->metadata()->Get("frequency").ValueOrDie(), "hourly");
+    ASSERT_EQ(table->num_rows(), (365 + 366) * 24);
+    const auto datetime = column<arrow::TimestampArray>(table, "datetime");
+    const auto value = column<arrow::DoubleArray>(table, "value");
+    EXPECT_EQ(value->null_count(), 0);
+    for (int64_t row = 0; row < table->num_rows(); ++row) {
+        ASSERT_EQ(datetime->Value(row), micros(2023y / January / 1, row));  // every hour of the two years, once
+        const year_month_day date{sys_days{2023y / January / 1} + days{row / 24}};
+        const int64_t y = static_cast<int>(date.year()) - 2022;
+        ASSERT_EQ(
+            value->Value(row),
+            value_of(y, static_cast<unsigned>(date.month()), static_cast<unsigned>(date.day()), row % 24 + 1)
+        );
+    }
 }
 
 TEST_F(ParquetFileTest, WeeksStartOnTheInitialDay) {
     ParquetMetadata metadata;
-    metadata.dimensions = {{"week", 2, "", TimeFrequency::Weekly}, {"day", 7, "", TimeFrequency::Daily}};
+    metadata.dimensions = {{"week", 2, "", TimeFrequency::Weekly}, {"hour", 168, "", TimeFrequency::Hourly}};
     metadata.labels = {{"value", "", ""}};
-    metadata.initial_datetime = sys_days{2025y / December / 30};  // a Tuesday; week 2 crosses into 2026
-    ParquetFile::open_file(path, 'w', metadata).close();
+    metadata.initial_datetime = sys_days{2025y / December / 30} + hours{9};  // a Tuesday; week 2 crosses into 2026
+    {
+        auto file = ParquetFile::open_file(path, 'w', metadata);
+        file.write({1.0}, {{"week", 1}, {"hour", 168}});
+        file.write({2.0}, {{"week", 2}, {"hour", 1}});
+    }
+    auto file = ParquetFile::open_file(path, 'r');
+    EXPECT_EQ(file.read({{"week", 2}, {"hour", 1}}), std::vector<double>{2.0});
     const auto table = read_with_arrow();
-    const auto week = std::static_pointer_cast<arrow::TimestampArray>(table->column(0)->chunk(0));
-    const auto day = std::static_pointer_cast<arrow::TimestampArray>(table->column(1)->chunk(0));
-    EXPECT_EQ(day->null_count(), 0);
-    EXPECT_EQ(week->Value(7), micros(2026y / January / 6));
-    EXPECT_EQ(day->Value(2), micros(2026y / January / 1));
-    EXPECT_EQ(day->Value(13), micros(2026y / January / 12));
+    ASSERT_EQ(table->num_rows(), 336);
+    const auto datetime = column<arrow::TimestampArray>(table, "datetime");
+    const auto value = column<arrow::DoubleArray>(table, "value");
+    for (int64_t row = 0; row < 336; ++row) {
+        ASSERT_EQ(datetime->Value(row), micros(2025y / December / 30, row));  // from midnight of the initial day
+    }
+    EXPECT_EQ(value->Value(167), 1.0);
+    EXPECT_EQ(value->Value(168), 2.0);  // January 6, 2026
+    EXPECT_EQ(value->null_count(), 334);
+}
+
+// stage x scenario x hour: the rows follow the declared order, so `datetime` restarts for each scenario and the
+// file is sorted only by what comes before it
+TEST_F(ParquetFileTest, APlainDimensionBetweenTwoTimeDimensions) {
+    ParquetMetadata metadata;
+    metadata.dimensions = {
+        {"area", 2, "", {}},
+        {"stage", 2, "", TimeFrequency::Monthly},
+        {"scenario", 2, "", {}},
+        {"hour", 744, "", TimeFrequency::Hourly},
+    };
+    metadata.labels = {{"load", "MW", ""}};
+    metadata.initial_datetime = sys_days{2025y / January / 1};
+    const int64_t month_hours[] = {744, 672};
+    const auto value_of = [](int64_t area, int64_t stage, int64_t scenario, int64_t hour) {
+        return static_cast<double>(((area * 10 + stage) * 10 + scenario) * 1000 + hour);
+    };
+    const auto each_cell = [&](auto&& visit) {
+        for (int64_t area = 1; area <= 2; ++area) {
+            for (int64_t stage = 1; stage <= 2; ++stage) {
+                for (int64_t scenario = 1; scenario <= 2; ++scenario) {
+                    for (int64_t hour = 1; hour <= month_hours[stage - 1]; ++hour) {
+                        visit(area, stage, scenario, hour);
+                    }
+                }
+            }
+        }
+    };
+    {
+        auto file = ParquetFile::open_file(path, 'w', metadata);
+        each_cell([&](int64_t area, int64_t stage, int64_t scenario, int64_t hour) {
+            file.write(
+                {value_of(area, stage, scenario, hour)},
+                {{"area", area}, {"stage", stage}, {"scenario", scenario}, {"hour", hour}}
+            );
+        });
+        expect_error(
+            [&] { file.write({0.0}, {{"area", 2}, {"stage", 2}, {"scenario", 2}, {"hour", 673}}); },
+            "Cannot write: dimension 'hour' value 673 names a calendar cell that does not exist"
+        );
+    }
+    auto file = ParquetFile::open_file(path, 'r');
+    each_cell([&](int64_t area, int64_t stage, int64_t scenario, int64_t hour) {
+        ASSERT_EQ(
+            file.read({{"area", area}, {"stage", stage}, {"scenario", scenario}, {"hour", hour}}),
+            std::vector<double>{value_of(area, stage, scenario, hour)}
+        );
+    });
+
+    std::unique_ptr<parquet::arrow::FileReader> reader;
+    const auto table = read_with_arrow(&reader);
+    // `datetime` stands where the first time dimension is declared
+    EXPECT_EQ(table->schema()->field_names(), (std::vector<std::string>{"area", "datetime", "scenario", "load"}));
+    ASSERT_EQ(table->num_rows(), 2 * 2 * (744 + 672));
+    const auto area_column = column<arrow::Int32Array>(table, "area");
+    const auto datetime = column<arrow::TimestampArray>(table, "datetime");
+    const auto scenario_column = column<arrow::Int32Array>(table, "scenario");
+    const auto load = column<arrow::DoubleArray>(table, "load");
+    int64_t row = 0;
+    each_cell([&](int64_t area, int64_t stage, int64_t scenario, int64_t hour) {
+        ASSERT_EQ(area_column->Value(row), area);
+        ASSERT_EQ(scenario_column->Value(row), scenario);
+        ASSERT_EQ(datetime->Value(row), micros(2025y / January / 1, (stage - 1) * 744 + hour - 1));
+        ASSERT_EQ(load->Value(row), value_of(area, stage, scenario, hour));
+        ++row;
+    });
+    // Sorted by area only: within an area, `datetime` goes back to the start of the month for scenario 2
+    EXPECT_LT(datetime->Value(744), datetime->Value(743));
+    const auto group = reader->parquet_reader()->metadata()->RowGroup(0);
+    EXPECT_EQ(group->sorting_columns(), (std::vector<parquet::SortingColumn>{{0, false, false}}));
+    // and the file says so itself
+    const auto layout = reader->parquet_reader()->metadata()->key_value_metadata()->Get("layout").ValueOrDie();
+    EXPECT_THAT(layout, HasSubstr("the rows are not sorted by 'datetime'"));
+}
+
+// A nested time dimension may be declared below what its parent's period holds: the period stops at the size
+TEST_F(ParquetFileTest, ANestedTimeDimensionSmallerThanItsPeriod) {
+    ParquetMetadata metadata;
+    metadata.dimensions = {{"month", 2, "", TimeFrequency::Monthly}, {"day", 28, "", TimeFrequency::Daily}};
+    metadata.labels = {{"price", "", ""}};
+    metadata.initial_datetime = sys_days{2025y / January / 1};
+    {
+        auto file = ParquetFile::open_file(path, 'w', metadata);
+        file.write({1.0}, {{"month", 1}, {"day", 28}});
+        file.write({2.0}, {{"month", 2}, {"day", 1}});
+    }
+    const auto table = read_with_arrow();
+    ASSERT_EQ(table->num_rows(), 56);  // January 29 to 31 have no row
+    const auto datetime = column<arrow::TimestampArray>(table, "datetime");
+    EXPECT_EQ(datetime->Value(27), micros(2025y / January / 28));
+    EXPECT_EQ(datetime->Value(28), micros(2025y / February / 1));
+    auto file = ParquetFile::open_file(path, 'r');
+    EXPECT_EQ(file.read({{"month", 1}, {"day", 28}}), std::vector<double>{1.0});
+    EXPECT_EQ(file.read({{"month", 2}, {"day", 1}}), std::vector<double>{2.0});
+}
+
+TEST_F(ParquetFileTest, PlainDimensionsBeforeAndAfterTheTimeDimensions) {
+    ParquetMetadata metadata;
+    metadata.dimensions = {
+        {"scenario", 2, "", {}},
+        {"month", 2, "", TimeFrequency::Monthly},
+        {"day", 31, "", TimeFrequency::Daily},
+        {"block", 3, "", {}},
+    };
+    metadata.labels = {{"price", "", ""}};
+    metadata.initial_datetime = sys_days{2025y / January / 1};
+    const int64_t month_days[] = {31, 28};
+    const auto value_of = [](int64_t scenario, int64_t month, int64_t day, int64_t block) {
+        return static_cast<double>(((scenario * 10 + month) * 100 + day) * 10 + block);
+    };
+    const auto each_cell = [&](auto&& visit) {
+        for (int64_t scenario = 1; scenario <= 2; ++scenario) {
+            for (int64_t month = 1; month <= 2; ++month) {
+                for (int64_t day = 1; day <= month_days[month - 1]; ++day) {
+                    for (int64_t block = 1; block <= 3; ++block) {
+                        visit(scenario, month, day, block);
+                    }
+                }
+            }
+        }
+    };
+    {
+        auto file = ParquetFile::open_file(path, 'w', metadata);
+        each_cell([&](int64_t scenario, int64_t month, int64_t day, int64_t block) {
+            file.write(
+                {value_of(scenario, month, day, block)},
+                {{"scenario", scenario}, {"month", month}, {"day", day}, {"block", block}}
+            );
+        });
+    }
+    auto file = ParquetFile::open_file(path, 'r');
+    each_cell([&](int64_t scenario, int64_t month, int64_t day, int64_t block) {
+        ASSERT_EQ(
+            file.read({{"scenario", scenario}, {"month", month}, {"day", day}, {"block", block}}),
+            std::vector<double>{value_of(scenario, month, day, block)}
+        );
+    });
+    expect_error(
+        [&] { file.read({{"scenario", 1}, {"month", 2}, {"day", 29}, {"block", 1}}); },
+        "Cannot read: dimension 'day' value 29 names a calendar cell that does not exist"
+    );
+
+    std::unique_ptr<parquet::arrow::FileReader> reader;
+    const auto table = read_with_arrow(&reader);
+    EXPECT_EQ(table->schema()->field_names(), (std::vector<std::string>{"scenario", "datetime", "block", "price"}));
+    ASSERT_EQ(table->num_rows(), 2 * (31 + 28) * 3);
+    const auto scenario_column = column<arrow::Int32Array>(table, "scenario");
+    const auto datetime = column<arrow::TimestampArray>(table, "datetime");
+    const auto block_column = column<arrow::Int32Array>(table, "block");
+    const auto price = column<arrow::DoubleArray>(table, "price");
+    int64_t row = 0;
+    each_cell([&](int64_t scenario, int64_t month, int64_t day, int64_t block) {
+        ASSERT_EQ(scenario_column->Value(row), scenario);
+        ASSERT_EQ(datetime->Value(row), micros(sys_days{2025y / January / 1} + days{(month - 1) * 31 + day - 1}));
+        ASSERT_EQ(block_column->Value(row), block);
+        ASSERT_EQ(price->Value(row), value_of(scenario, month, day, block));
+        ++row;
+    });
+    // The time dimensions are next to each other, so every dimension column is a sort key
+    const auto group = reader->parquet_reader()->metadata()->RowGroup(0);
+    EXPECT_EQ(
+        group->sorting_columns(),
+        (std::vector<parquet::SortingColumn>{{0, false, false}, {1, false, false}, {2, false, false}})
+    );
+}
+
+TEST_F(ParquetFileTest, SeveralRowGroupsWithATimeDimension) {
+    // One label: a row group holds 2^20 rows. 50 scenarios of 30 months of hours are a little more.
+    ParquetMetadata metadata;
+    metadata.dimensions = {
+        {"scenario", 50, "", {}},
+        {"stage", 30, "", TimeFrequency::Monthly},
+        {"hour", 744, "", TimeFrequency::Hourly},
+    };
+    metadata.labels = {{"value", "", ""}};
+    metadata.initial_datetime = sys_days{2024y / January / 1};
+    std::vector<int64_t> stage_start = {0};  // the hours before each stage
+    for (int stage = 0; stage < 30; ++stage) {
+        stage_start.push_back(stage_start.back() + 24 * days_in(2024y / January + months{stage}));
+    }
+    const int64_t scenario_rows = stage_start.back();
+    const int64_t rows = 50 * scenario_rows;
+    ASSERT_GT(rows, int64_t{1} << 20);
+    // The last hour of February and of the last stage, in every scenario; everything else stays null
+    {
+        auto file = ParquetFile::open_file(path, 'w', metadata);
+        for (int64_t scenario = 1; scenario <= 50; ++scenario) {
+            file.write({scenario + 0.25}, {{"scenario", scenario}, {"stage", 2}, {"hour", 696}});
+            file.write({scenario + 0.75}, {{"scenario", scenario}, {"stage", 30}, {"hour", 720}});
+        }
+    }
+    auto file = ParquetFile::open_file(path, 'r');
+    for (int64_t scenario = 50; scenario >= 1; --scenario) {
+        ASSERT_EQ(
+            file.read({{"scenario", scenario}, {"stage", 30}, {"hour", 720}}),
+            std::vector<double>{scenario + 0.75}
+        );
+        ASSERT_EQ(
+            file.read({{"scenario", scenario}, {"stage", 2}, {"hour", 696}}),
+            std::vector<double>{scenario + 0.25}
+        );
+        ASSERT_TRUE(std::isnan(file.read({{"scenario", scenario}, {"stage", 3}, {"hour", 1}})[0]));
+    }
+    expect_error([&] { file.read({{"scenario", 50}, {"stage", 30}, {"hour", 721}}); }, "does not exist");
+
+    std::unique_ptr<parquet::arrow::FileReader> reader;
+    const auto table = read_with_arrow(&reader);
+    const auto footer = reader->parquet_reader()->metadata();
+    EXPECT_EQ(footer->num_rows(), rows);
+    ASSERT_EQ(footer->num_row_groups(), 2);
+    EXPECT_EQ(footer->RowGroup(0)->num_rows(), int64_t{1} << 20);
+    const auto datetime = column<arrow::TimestampArray>(table, "datetime");
+    const auto value = column<arrow::DoubleArray>(table, "value");
+    EXPECT_EQ(datetime->null_count(), 0);
+    EXPECT_EQ(value->null_count(), rows - 100);
+    for (int64_t scenario = 1; scenario <= 50; ++scenario) {
+        const int64_t first = (scenario - 1) * scenario_rows;
+        const int64_t february = first + stage_start[1] + 695;
+        EXPECT_EQ(value->Value(february), scenario + 0.25);
+        EXPECT_EQ(datetime->Value(february), micros(2024y / February / 29, 23));
+        EXPECT_EQ(datetime->Value(february + 1), micros(2024y / March / 1));
+        EXPECT_EQ(value->Value(first + scenario_rows - 1), scenario + 0.75);
+        EXPECT_EQ(datetime->Value(first + scenario_rows - 1), micros(2026y / June / 30, 23));
+    }
 }
 
 // ============================================================================
@@ -393,7 +727,7 @@ TEST_F(ParquetFileTest, ArrowReadsASelfDescribingFile) {
     const auto table = read_with_arrow(&reader);
     const auto& schema = *table->schema();
 
-    // Columns: the dimensions, then the labels
+    // Columns: the dimensions, then the labels. No time dimension, so no `datetime`.
     EXPECT_EQ(schema.field_names(), (std::vector<std::string>{"scenario", "block", "plant_a", "plant_b"}));
     EXPECT_TRUE(schema.field(0)->type()->Equals(arrow::int32()));
     EXPECT_FALSE(schema.field(0)->nullable());
@@ -414,11 +748,14 @@ TEST_F(ParquetFileTest, ArrowReadsASelfDescribingFile) {
     const auto& key_values = *footer->key_value_metadata();
     EXPECT_EQ(key_values.Get("description").ValueOrDie(), "Generation by plant");
     EXPECT_THAT(key_values.Get("layout").ValueOrDie(), HasSubstr("One row per cell"));
+    EXPECT_THAT(key_values.Get("layout").ValueOrDie(), testing::Not(HasSubstr("datetime")));  // nor a word about it
     const auto json = key_values.Get("quiver").ValueOrDie();
     EXPECT_THAT(json, HasSubstr("\"format\": \"quiver parquet file\""));
     EXPECT_THAT(json, HasSubstr("\"name\": \"scenario\""));
     EXPECT_THAT(json, HasSubstr("\"size\": 3"));
+    EXPECT_THAT(json, HasSubstr("\"column\": \"scenario\""));
     EXPECT_THAT(json, HasSubstr("\"unit\": \"GWh\""));
+    EXPECT_THAT(json, testing::Not(HasSubstr("time_column")));  // no time dimension, no `datetime`
     EXPECT_TRUE(key_values.Contains("ARROW:schema"));
     EXPECT_THAT(footer->created_by(), testing::StartsWith("quiver "));
 
@@ -533,6 +870,17 @@ TEST_F(ParquetFileTest, OpenValidatesItsArguments) {
     rejects([](auto& m) { m.dimensions[2].name = "MONTH"; }, "the name 'MONTH' is used more than once");
     rejects([](auto& m) { m.labels[0].name = "Scenario"; }, "the name 'Scenario' is used more than once");
     rejects([](auto& m) { m.labels.push_back({"PRICE", "", ""}); }, "the name 'PRICE' is used more than once");
+    // `datetime` is the time column's name, in a file that has one or not
+    const std::string reserved = "' is reserved: 'datetime' is the column that holds the time dimensions";
+    rejects([](auto& m) { m.dimensions[0].name = "datetime"; }, "the name 'datetime" + reserved);
+    rejects([](auto& m) { m.labels[0].name = "DateTime"; }, "the name 'DateTime" + reserved);
+    rejects(
+        [](auto& m) {
+            m = simple_metadata();
+            m.labels[1].name = "datetime";
+        },
+        "the name 'datetime" + reserved
+    );
     rejects([](auto& m) { m.dimensions[0].size = 0; }, "dimension 'scenario' has size 0");
     rejects([](auto& m) { m.labels.clear(); }, "at least one label is required");
     rejects([](auto& m) { m.initial_datetime.reset(); }, "initial_datetime is required");
@@ -550,7 +898,34 @@ TEST_F(ParquetFileTest, OpenValidatesItsArguments) {
         },
         "the dimensions hold more cells than a file can have"
     );
+    // More combinations of the time indices than the table of them may hold
+    rejects(
+        [](auto& m) { m.dimensions = {{"hour", (int64_t{1} << 27) + 1, "", TimeFrequency::Hourly}}; },
+        "the time dimensions hold 134217729 cells; the most a file can have is 134217728"
+    );
+    // The timestamps stop at the year 9999, as initial_datetime does. From 2024-02-10T07:00:
+    const std::string late = ", which from initial_datetime ends after the year 9999";
+    const auto outermost = [](TimeFrequency frequency, int64_t size) {
+        return [=](auto& m) { m.dimensions = {{"t", size, "", frequency}}; };
+    };
+    rejects(outermost(TimeFrequency::Yearly, 7977), "dimension 't' has size 7977" + late);
+    rejects(outermost(TimeFrequency::Monthly, 7976 * 12 + 12), "dimension 't' has size 95724" + late);
+    const int64_t days_left = (sys_days{10000y / January / 1} - sys_days{2024y / February / 10}).count();
+    rejects(outermost(TimeFrequency::Weekly, days_left / 7 + 1), "dimension 't' has size");
+    rejects(outermost(TimeFrequency::Daily, days_left + 1), "dimension 't' has size");
+    rejects(
+        outermost(TimeFrequency::Hourly, days_left * 24 - 6),
+        "dimension 't' has size " + std::to_string(days_left * 24 - 6) + late
+    );
     EXPECT_FALSE(fs::exists(path + ".parquet"));  // rejected before the file is created
+    {
+        auto metadata = nested_metadata();
+        outermost(TimeFrequency::Yearly, 7976)(metadata);  // the last year is 9999
+        ParquetFile::open_file(path, 'w', metadata).close();
+        const auto datetime = column<arrow::TimestampArray>(read_with_arrow(), "datetime");
+        EXPECT_EQ(datetime->Value(7975), micros(9999y / January / 1));
+        fs::remove(path + ".parquet");
+    }
 }
 
 TEST_F(ParquetFileTest, RefusesFilesItDidNotWrite) {
@@ -619,6 +994,42 @@ TEST_F(ParquetFileTest, RefusesAFileThatDoesNotMatchItsMetadata) {
     expect_error(open, mismatch);  // read() would decode it as doubles
     forge(table->Slice(0, 5), json);
     expect_error(open, mismatch);
+
+    // With time dimensions the row count is the cells that exist: 2 x (29 + 31 + 30), not 2 x 3 x 31
+    ParquetFile::open_file(path, 'w', nested_metadata()).close();
+    const auto nested = read_with_arrow(&reader);
+    const std::string nested_json =
+        reader->parquet_reader()->metadata()->key_value_metadata()->Get("quiver").ValueOrDie();
+    reader.reset();
+    ASSERT_EQ(nested->num_rows(), 180);
+    forge(nested, nested_json);
+    EXPECT_NO_THROW(open());
+    forge(arrow::ConcatenateTables({nested, nested->Slice(0, 6)}).ValueOrDie(), nested_json);  // a row per cell
+    expect_error(open, mismatch);
+    forge(nested->Slice(0, 179), nested_json);
+    expect_error(open, mismatch);
+    const auto nullable = arrow::field("datetime", arrow::timestamp(arrow::TimeUnit::MICRO), true);
+    forge(nested->SetColumn(1, nullable, nested->column(1)).ValueOrDie(), nested_json);
+    expect_error(open, mismatch);  // `datetime` is required
+    forge(nested->RenameColumns({"scenario", "day", "price"}).ValueOrDie(), nested_json);
+    expect_error(open, mismatch);
+
+    // A few bytes of metadata that declare 60 million hours over one row: refused by the row count, before the table
+    // of those hours is built (it took seconds and gigabytes)
+    auto one_hour = simple_metadata();
+    one_hour.dimensions = {{"hour", 1, "", TimeFrequency::Hourly}};
+    one_hour.initial_datetime = sys_days{2025y / January / 1};
+    ParquetFile::open_file(path, 'w', one_hour).close();
+    const auto one_row = read_with_arrow(&reader);
+    std::string many_hours = reader->parquet_reader()->metadata()->key_value_metadata()->Get("quiver").ValueOrDie();
+    reader.reset();
+    forge(one_row, many_hours);
+    EXPECT_NO_THROW(open());
+    many_hours.replace(many_hours.find("\"size\": 1"), 9, "\"size\": 60000000");
+    forge(one_row, many_hours);
+    const auto before = std::chrono::steady_clock::now();
+    expect_error(open, mismatch);
+    EXPECT_LT(std::chrono::steady_clock::now() - before, seconds{2});
 
     // Half of a file this class wrote
     ParquetFile::open_file(path, 'w', simple_metadata()).close();

@@ -11,9 +11,12 @@ callers to change something are prefixed **BREAKING** and say what to do.
 
 - **`quiver::ParquetFile`: a self-describing Parquet file type (C++ only).** A new class,
   separate from `BinaryFile` and the `.qvr` format, that writes and reads a multidimensional table
-  of doubles as one ordinary Parquet file: one row per cell, a column per dimension and a nullable
-  `DOUBLE` column per label. A time dimension is a `TIMESTAMP` column computed from its frequency
-  and the file's initial datetime; units and descriptions are field metadata; the file description,
+  of doubles as one ordinary Parquet file: one row per cell, an index column per dimension and a
+  nullable `DOUBLE` column per label. The time dimensions of a file (hours in months in years)
+  are one `TIMESTAMP` column, `datetime`, the start of the row's innermost period, computed from
+  the frequencies and the file's initial datetime; only calendar cells that exist are rows, so a
+  February has 28 or 29 days of rows whatever size the day dimension declares, and `datetime` is a
+  reserved name. The calendar must end by the year 9999. Units and descriptions are field metadata; the file description,
   a layout paragraph and a JSON summary are footer key-values, so DuckDB, pyarrow, polars or an
   agent can use the file with no Quiver code. Written through Apache Arrow C++ 27.0.0 (a new
   private, static build dependency) in the current format: version 2.6, data pages V2 with CRC
