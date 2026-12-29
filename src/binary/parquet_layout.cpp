@@ -6,6 +6,7 @@
 #include <arrow/buffer.h>
 #include <arrow/builder.h>
 #include <arrow/io/interfaces.h>
+#include <arrow/util/compression.h>
 #include <arrow/util/key_value_metadata.h>
 #include <parquet/api/reader.h>
 #include <parquet/api/writer.h>
@@ -39,6 +40,15 @@ constexpr int64_t MAX_PAGE_BYTES = std::numeric_limits<int32_t>::max();  // a pa
 // The header of the single data page of a value chunk is 19 to 31 bytes (it grows with the row count). Two
 // pages would take at least 38.
 constexpr int64_t MAX_PAGE_HEADER_BYTES = 32;
+// Zstandard for the dimension and label columns. The label indices of a row group are one cycle, 0 to
+// n_labels - 1, repeated once per cell, and a compressor only removes the repeats it can reach: Snappy and LZ4
+// look back 64 KB, a cycle of 30,000 labels is 56 KB and one of 1,000,000 is 2.5 MB. The window is zstd's
+// largest that every decoder accepts by default (2^27), and long-distance matching is what finds a repeat that
+// far back at this level. The two ids are zstd's stable ZSTD_c_* values; Arrow does not install zstd.h.
+constexpr int ZSTD_LEVEL = 3;
+constexpr int ZSTD_WINDOW_LOG_ID = 101;  // ZSTD_c_windowLog
+constexpr int ZSTD_WINDOW_LOG = 27;
+constexpr int ZSTD_LONG_DISTANCE_MATCHING_ID = 160;  // ZSTD_c_enableLongDistanceMatching
 // Bounds for decoding a footer nobody has checked yet (validated_footer). A full row group is at least
 // TARGET_ROWS_PER_GROUP / 2 rows of 8 bytes, which bounds the row groups a file of a given size can hold.
 constexpr int64_t MIN_FULL_GROUP_BYTES = TARGET_ROWS_PER_GROUP / 2 * 8;
@@ -140,6 +150,9 @@ int64_t payload_offset(const pq::ColumnChunkMetaData& value, int64_t rows) {
 std::shared_ptr<pq::WriterProperties> writer_properties() {
     const std::string value(VALUE_COLUMN);
     const auto unlimited = std::numeric_limits<int64_t>::max();
+    const auto zstd = std::make_shared<arrow::util::ZstdCodecOptions>();
+    zstd->compression_level = ZSTD_LEVEL;
+    zstd->compression_context_params = {{ZSTD_WINDOW_LOG_ID, ZSTD_WINDOW_LOG}, {ZSTD_LONG_DISTANCE_MATCHING_ID, 1}};
     pq::WriterProperties::Builder builder;
     builder.created_by(std::string(CREATED_BY) + QUIVER_VERSION)
         ->data_page_version(pq::ParquetDataPageVersion::V1)
@@ -148,10 +161,12 @@ std::shared_ptr<pq::WriterProperties> writer_properties() {
         ->max_rows_per_page(unlimited)
         ->dictionary_pagesize_limit(unlimited)
         ->write_batch_size(BATCH_ROWS)
-        ->compression(pq::Compression::SNAPPY)
+        ->compression(pq::Compression::ZSTD)
+        ->codec_options(zstd)
         ->disable_statistics(std::string(LABEL_COLUMN))
         // The value chunk is raw doubles that write() overwrites: nothing derived from them may be stored
         ->compression(value, pq::Compression::UNCOMPRESSED)
+        ->codec_options(value, std::make_shared<arrow::util::CodecOptions>())  // Arrow refuses a level here
         ->disable_dictionary(value)
         ->disable_statistics(value)
         ->disable_page_checksum()

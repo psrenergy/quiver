@@ -117,7 +117,7 @@ Settled questions — don't relitigate without the user; each was decided delibe
   DataFusion and Parquet2.jl read a file directly and nothing has to travel beside it. The layout
   is long: one row per (cell, label), label innermost, with a `required int32` column per dimension
   (1-based, the `dims` values), `label` (string) and `value` (`required double`). The dimension and
-  label columns are dictionary-encoded, Snappy-compressed and written once; each row group's
+  label columns are dictionary-encoded, Zstandard-compressed and written once; each row group's
   `value` chunk is one PLAIN, uncompressed data page with no statistics, so its payload is
   byte-identical to the old `.qvr` records and `write()` overwrites them in place. The metadata
   TOML lives in the footer under the key-value key `quiver` (file version `"2"`; `validate()`
@@ -147,12 +147,28 @@ Settled questions — don't relitigate without the user; each was decided delibe
   refuse it, into about 230x its size, so `read_footer` caps Arrow's Thrift list size by the file
   size (a crafted 21 MB file went from 4.8 GB to 34 MB before refusal; the worst case found is
   143 MB for a 199 KB file in a Debug build) and a file has at most 253 dimensions
-  (`Cannot open_file: <n> dimensions exceed the 253 a binary file can have`); above about 30,000 labels a file is about 25% larger than the hand-written writer made
-  it (192 against 157 MiB at 500 cells x 40,000 labels), because Arrow's Snappy matches within
-  64 KB blocks and the label index cycle is longer than that; creating such a file peaks at
+  (`Cannot open_file: <n> dimensions exceed the 253 a binary file can have`); the label column
+  costs under 1% of the values up to about 100,000 labels when the count is a multiple of 8, more
+  when it is not, and is not fixed above about 1,000,000 labels. Its indices are one cycle
+  (0 to `n_labels` - 1) per cell, and Zstandard (level 3, a 2^27 window, long-distance matching)
+  removes every repeat it can reach, where Snappy, used first, looked back 64 KB and left a file of
+  more than about 30,000 labels 24% to 39% larger than its values (2,625 MiB for 2,060 MiB of values
+  at 2,700 cells x 100,000 labels; 2,075 MiB now). Measured, label chunk against values: 0.2% at
+  30,000 labels, 0.6% at 100,000, 4.2% at 1,000,000, 9.1% at 2,000,000. Two things are left. The
+  first cycle of each row group has nothing to repeat, and a row group above 32,768 labels holds
+  only `2^23 / n_labels` cells (8 at 1,000,000, 4 at 2,000,000). And Parquet bit-packs the indices,
+  so the cycle repeats byte for byte only every `8 / gcd(8, n_labels x bits)` cells: every cell for
+  a multiple of 8, every 2, 4 or 8 otherwise, 8 for an odd count. So any label count that is not a
+  multiple of 8 costs more: 0.4% at 100,008, 1.0% at 100,004, 1.3% at 100,002, 3.0% at 100,001;
+  1.1% at 30,001, 9.4% at 300,001, 7.4% at 999,999; and above 2^20 labels, where a group has fewer
+  than 8 cells, 5.5% at 1,100,008, 9.7% at 1,100,004, 17.5% at 1,100,002 and 29% at 1,100,001
+  (42% with Snappy) and at 1,500,001 (45%). No codec fixes that, and the layouts that would (delta
+  indices, a plain label column whose page is `rows x name length`) are rejected or unbounded in
+  memory; the lever left is more cells in a row group of a many-label file, which raises the
+  per-group memory bound — open, for the maintainer; creating a many-label file peaks at
   1.3x to 2.4x the old writer's memory (148 against 63 MB at 40,000 labels), bounded by the row
   group and not by the file; the published binaries embed Arrow, Thrift and simdjson (Apache-2.0),
-  Snappy, xsimd and uriparser (BSD-3), zlib and Boost, and ship no third-party licence or NOTICE
+  Zstandard, xsimd and uriparser (BSD-3), zlib and Boost, and ship no third-party licence or NOTICE
   text yet — open, for the maintainer; no Quiver test decodes
   what is written for the
   columns its own reader skips (`tests/fixtures/check_parquet.py` is the pyarrow and DuckDB
@@ -680,25 +696,28 @@ JS has no generator — update the hand-written symbol table in `bindings/js/src
   type, MSVC runtime, and on macOS architecture, sysroot and the 13.3 deployment floor
   (repeated there because `Platform.cmake` is included later). `CMAKE_<LANG>_FLAGS` are not
   forwarded, so a coverage build does not instrument Arrow. The build is minimal: static only,
-  `ARROW_PARQUET` + `ARROW_WITH_SNAPPY`, `ARROW_DEPENDENCY_SOURCE=BUNDLED` (Arrow downloads and
-  builds Thrift, Boost, zlib, Snappy, simdjson, xsimd and uriparser itself — no system package is
+  `ARROW_PARQUET` + `ARROW_WITH_ZSTD` (the one codec; `ARROW_WITH_SNAPPY=OFF`),
+  `ARROW_DEPENDENCY_SOURCE=BUNDLED` (Arrow downloads and
+  builds Thrift, Boost, zlib, zstd 1.6.0, simdjson, xsimd and uriparser itself — no system package is
   used), no mimalloc/re2/utf8proc/tests/utilities/encryption, and **`ARROW_SIMD_LEVEL=NONE` with
   `ARROW_RUNTIME_SIMD_LEVEL=NONE`**, the same pre-AVX2 rule as `CSV_NO_SIMD`. Those two options do
-  not reach the bundled Snappy, which probes for SSSE3, SSE4.2 CRC32 and BMI2 by compiling an
-  intrinsic; MSVC accepts one with no `/arch` flag, so Snappy's compressor used `crc32`
-  unconditionally. `quiver_add_arrow()` writes `build/arrow/snappy_no_simd.cmake`, which sets the
-  three `SNAPPY_HAVE_*` results to 0, and passes it as `CMAKE_PROJECT_INCLUDE`, which Arrow hands
-  to the projects it builds — do not remove it. Checked by disassembly on MSVC Debug: `snappy.lib`
-  holds no `crc32`/`bzhi`/`pshufb`, and the only such instructions (and the only AVX-512 ones) in
-  `arrow_bundled_dependencies.lib` are in simdjson's `westmere`/`icelake` kernels, which simdjson
+  not reach the bundled dependencies. zstd needs no override (Snappy, used first, did: it compiled
+  `crc32` in unconditionally under MSVC): it compiles BMI2 in only under `-mbmi2` / `/arch:AVX2`,
+  and otherwise, on GCC and Clang, selects its BMI2 functions by CPUID at run time (read in
+  `portability_macros.h`, not disassembled). Checked by disassembly of `zstd_static.lib` on MSVC:
+  the Debug one holds nothing above SSE2; the Release one holds 33 SSE4.1/AVX-512 instructions
+  (`pmaxud`, `pmovzxdq`, `vpabsq`, `vpmaxuq`, `vpmullq`) at six sites, each behind the
+  auto-vectorizer's own `cmp __isa_available` branch, which is MSVC's run-time dispatch. The rest
+  of `arrow_bundled_dependencies.lib` was checked on MSVC Debug only, before zstd replaced Snappy in
+  it: the only such instructions were in simdjson's `westmere`/`icelake` kernels, which simdjson
   selects by CPUID at run time. Not run on a pre-SSE4.2 machine. Each configuration
   installs into its own directory, so a multi-config generator never links Debug against Release.
   On Linux the target adds `--exclude-libs` for the three archives, because Arrow marks its API
   `visibility("default")` even when static; macOS has no equivalent yet and exports those symbols.
   Costs measured on Windows (MSVC, Ninja, Debug, 14 cores): Arrow alone takes 7 minutes, and a
   clean build went from 4.7 to 7.5 minutes because the two overlap; the build tree grows by 3 GB;
-  and once code uses the library `libquiver.dll` grows (a writer plus a reader: 4.6 to 11.9 MB in
-  Release, 17.9 to 60.2 MB in Debug) and gains a runtime dependency on `MSVCP140_ATOMIC_WAIT.dll`
+  and once code uses the library `libquiver.dll` grows (a writer plus a reader: 4.6 to 12.3 MB in
+  Release, 17.9 to 61.2 MB in Debug) and gains a runtime dependency on `MSVCP140_ATOMIC_WAIT.dll`
   (part of the VC++ 2019 16.8+ redistributable). Boost unpacks files 204 characters below the
   build directory (test sources that are never compiled; the deepest object file is 114), so on a
   Windows machine without long paths enabled the build directory's own path would have to stay

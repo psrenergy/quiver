@@ -113,7 +113,7 @@ C++ core and C API suites live here; binding suites live in each binding's `test
   (no Python at test runtime). `parquet_resaved.parquet` also pins the message one layer up, in
   `test_c_api_binary_file.cpp` and `test_sandbox_binary.cpp`; the Julia test writes its own
   non-Parquet bytes, because the Quiver.jl mirror vendors only `tests/schemas`. Quiver's reader never decodes the dimension or label columns, a
-  Snappy block or a page header, so these suites pass whatever those bytes are:
+  compressed block or a page header, so these suites pass whatever those bytes are:
   `tests/fixtures/check_parquet.py` has `quiver_cli` write files and pyarrow and DuckDB read every
   column, the row groups, the statistics and the footer key back. It is not a ctest test and not
   in `test-all.bat`: `ci.yml`'s `build` job runs it after `ctest` on its two `ubuntu-24.04` legs

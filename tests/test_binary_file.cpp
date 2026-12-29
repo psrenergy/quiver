@@ -1005,17 +1005,19 @@ TEST_F(BinaryTempFileFixture, ValueChunkMustFollowItsLabelChunk) {
 
     // data_page_offset is field 9 of the chunk's metadata, right after field 7: the byte 0x26, then the offset
     // as a zigzag varint (two bytes here). The page header before the payload is 19 to 31 bytes.
+    const auto field = [](uint32_t zigzag) {
+        return std::string{'\x26', static_cast<char>((zigzag & 0x7F) | 0x80), static_cast<char>(zigzag >> 7)};
+    };
     size_t at = std::string::npos;
+    uint32_t zigzag = 0;
     for (size_t header = 19; header <= 31 && at == std::string::npos; ++header) {
-        const auto zigzag = static_cast<uint32_t>(payload - header) * 2;
-        ASSERT_TRUE(zigzag >= 128 && zigzag < 16384);
-        at = bytes.find(
-            std::string{'\x26', static_cast<char>((zigzag & 0x7F) | 0x80), static_cast<char>(zigzag >> 7)},
-            payload
-        );
+        zigzag = static_cast<uint32_t>(payload - header) * 2;
+        ASSERT_TRUE(zigzag >= 128 + 16 && zigzag < 16384);
+        at = bytes.find(field(zigzag), payload);
     }
     ASSERT_NE(at, std::string::npos);
-    bytes[at + 1] ^= 0x10;  // 8 bytes earlier or later: still inside the file
+    // 8 bytes earlier: still inside the file (the chunk ends where the footer starts, so later would not be)
+    bytes.replace(at, 3, field(zigzag - 16));
     write_file_bytes(bytes);
     expect_not_a_quiver_file("the value chunk of row group 1 does not start where its label chunk ends");
 }

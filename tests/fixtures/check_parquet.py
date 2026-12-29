@@ -104,8 +104,10 @@ def check(path, rows, cols, n):
             chunk = group.column(c)
             in_group = expected[first : first + group.num_rows]
             statistics = chunk.statistics
-            assert chunk.compression == "SNAPPY" and "RLE_DICTIONARY" in chunk.encodings, chunk
+            assert chunk.compression == "ZSTD" and "RLE_DICTIONARY" in chunk.encodings, chunk
             assert (statistics.min, statistics.max, statistics.null_count) == (min(in_group), max(in_group), 0), chunk
+        label = group.column(2)
+        assert label.compression == "ZSTD" and "RLE_DICTIONARY" in label.encodings, label
         value = group.column(3)
         assert value.compression == "UNCOMPRESSED" and set(value.encodings) <= {"PLAIN", "RLE"}, value
         assert not value.has_dictionary_page and (value.statistics is None or not value.statistics.has_min_max), value

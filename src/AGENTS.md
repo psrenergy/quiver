@@ -1171,7 +1171,7 @@ Bound in **Julia and Lua** (root design decision); Lua binds these C++ classes d
 
 `path.parquet` is a Parquet file created, and its footer read, by `src/binary/parquet_layout.{h,cpp}` through
 Apache Arrow's parquet module (`::parquet`, aliased `pq` there because `quiver::parquet` shadows the name; root
-design decision, which also lists the rejected formats). The file holds no Thrift, Snappy or page encoding of
+design decision, which also lists the rejected formats). The file holds no Thrift, compression or page encoding of
 its own: it sets writer properties, streams batches, and checks `FileMetaData`. Arrow reads and writes through
 two small stream adapters (`Sink`, `Source`) over `std::fstream`, so a path means the same file to Arrow and
 to `BinaryFile`'s own streams (Arrow's file classes read a path as UTF-8 on Windows). Two entry points, both taking the extensionless
@@ -1184,15 +1184,44 @@ path: `parquet::write_skeleton(path, metadata)` and `parquet::read_footer(path)`
 - **Written once**: `write_skeleton` creates the *whole* file at open-for-write, every value NaN, footer
   included, so the file is valid Parquet from that moment and after every `write()`. It goes through
   `pq::ParquetFileWriter` in batches of 2^16 rows, so no column is ever whole in memory. The dimension and label
-  chunks are dictionary-encoded (`RLE_DICTIONARY`) and Snappy-compressed, one data page per chunk; a dimension
+  chunks are dictionary-encoded (`RLE_DICTIONARY`) and Zstandard-compressed, one data page per chunk; a dimension
   column goes through `WriteBatch` and carries min/max statistics, the label column through `WriteArrow` with a
   `DictionaryArray` (the dictionary and its indices, so Arrow hashes no label per row) and carries none. Neither
   is ever touched again. Creation costs about 10 s per GB of payload in Release (200 s in Debug), most of it Arrow's
   dictionary encoder hashing each dimension value and run-length encoding the indices; Arrow has no direct
-  dictionary path for an integer column. Above about 30,000 labels the label chunk stops compressing: its index
-  cycle (`n_labels` x the index bit width) is longer than the 64 KB block Arrow's Snappy matches within, so a file
-  is about 25% larger than its payload (500 cells x 40,000 labels: 192 MiB for 153 MiB of values; the label chunk of
-  a group is 16.9 MB where the hand-written compressor made it 1.9 MB).
+  dictionary path for an integer column.
+- **The codec** is Zstandard at level 3 with `ZSTD_c_windowLog` 27 and `ZSTD_c_enableLongDistanceMatching`
+  (`writer_properties()`, an `arrow::util::ZstdCodecOptions`; the two parameter ids are spelled as numbers because
+  Arrow does not install `zstd.h`, and the value column gets default `CodecOptions` of its own because Arrow
+  refuses a level on an uncompressed column). It is there for the label chunk: the indices of a row group are one
+  cycle, 0 to `n_labels` - 1, repeated once per cell and bit-packed at `ceil(log2(n_labels))` bits, so a cycle
+  is `n_labels x bits / 8` bytes (56 KB at 30,000 labels, 2.5 MB at 1,000,000) and compresses only if the
+  compressor can look back that far. Snappy (and LZ4) look back 64 KB, so above about 30,000 labels the chunk did
+  not compress at all and a file was 24% to 39% larger than its payload. zstd's level alone sets a window of
+  2 MB (level 3) to 8 MB (level 19), and at a low level its hash table loses a match that far back, so both
+  parameters are needed: on the 17.7 MB label page of 100,001 labels, level 3 gives 5.7 MB, with the window
+  4.9 MB, with long-distance matching too 1.9 MB (level 9 with the window: 1.8 MB, and 3 times slower on a page
+  that does not compress).
+  2^27 is the largest window every zstd decoder accepts without being asked, and zstd shrinks it to the page.
+  Label chunk against payload, Release, Snappy then Zstandard: 0.30% and 0.003% at 10 labels, 1.4% and 0.13% at
+  1,000, 23.7% and 0.18% at 30,000, 27.3% and 0.64% at 100,000, 39.0% and 4.2% at 1,000,000. The first cycle of every row
+  group has nothing to repeat and is stored as it is, which is most of that 4.2%: a group of 1,000,000 labels
+  is 8 cells. **What it cannot fix is bit alignment.** The bit-packed
+  cycle repeats byte for byte only after `8 / gcd(8, n_labels x bits)` cycles: 1 for an `n_labels` divisible by
+  8, up to 8 for an odd one. The first cells of each row group, up to that many, stay uncompressed, and above
+  32,768 labels a group holds only `2^23 / n_labels` cells: 1.1% at 30,001 labels, 3.0% at 100,001, 3.6% at
+  131,071, 9.4% at 300,001, 7.4% at 999,999, and 29% at 1,100,001 (8 cycles to realign, 7 cells in a group; 42%
+  with Snappy). It is every count that is not a multiple of 8, not only the odd ones: 0.42% at 100,008, 0.98% at
+  100,004, 1.3% at 100,002, 3.0% at 100,001; 5.5% at 1,100,008, 9.7% at 1,100,004, 17.5% at 1,100,002. And above
+  about 1,000,000 labels the cost grows for every count, because a group holds so few cells: 9.1% at 2,000,000
+  (4 cells in a group), 17% at 4,000,000 (2 cells), 29.5% at 1,500,001 and 29.8% at 2,000,001 (45% and 48% with
+  Snappy). Only more cells per row group would lower that, at the price of the per-group memory bound. Creating a file costs about what it did: the peak working set is the same (30 MB at 1,000 labels, 161 MB at
+  100,000, 390 MB at 1,000,000), and the CPU time for 2 GiB of payload in Release went from 16-17 s to 19 s at
+  1,000 labels, from 20-21 s to 21-26 s at 100,000 and from 33-35 s to 33-42 s at 1,000,000, on a machine whose
+  repeated runs differ by that much; wall-clock time followed the disk (15 to 120 s for either build). Without
+  long-distance matching level 3 was no faster and left 100,001 labels at 8.2% of the payload instead of 3.2%;
+  level 9 matched the sizes at 1.5 to 2 times the CPU. The dimension chunks are tiny under either codec, so one
+  codec serves all three columns.
 - **The value chunk** of each row group is a single `PLAIN`, uncompressed V1 data page with no statistics and no
   CRC (`writer_properties()`: unlimited `data_pagesize` and `max_rows_per_page`, no dictionary, no statistics, no
   page index, no size statistics). Its payload is not aligned: Arrow has no way to pad before a page, so the
@@ -1256,7 +1285,7 @@ path: `parquet::write_skeleton(path, metadata)` and `parquet::read_footer(path)`
   (`GarbageFileIsRejected`, `DimensionCountIsLimitedToWhatTheReaderAccepts`); the string limit and that reopen
   are not (a 176 MB file), they were run by hand. A `std::bad_alloc` from Arrow is not mapped to
   the `not a Quiver binary file` message.
-- **The reader ignores the label and dimension columns.** It never decodes a dictionary page, a Snappy block or
+- **The reader ignores the label and dimension columns.** It never decodes a dictionary page, a compressed block or
   a page header: labels and coordinates come from the footer's metadata, values from the offset table. Those
   columns exist for other readers, and the C++ suites therefore pass whatever their bytes are —
   `tests/fixtures/check_parquet.py` (pyarrow and DuckDB; run by `ci.yml`'s `build` job on its `ubuntu-24.04`

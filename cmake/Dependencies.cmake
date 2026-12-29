@@ -170,10 +170,12 @@ function(quiver_add_arrow)
         # Linked into the shared libquiver.
         -DARROW_POSITION_INDEPENDENT_CODE=ON
         -DARROW_PARQUET=ON
-        # The dimension and label columns are Snappy-compressed.
-        -DARROW_WITH_SNAPPY=ON
+        # The dimension and label columns are Zstandard-compressed, and nothing else is: Snappy, the
+        # parquet module's default companion, stays out of the build.
+        -DARROW_WITH_ZSTD=ON
+        -DARROW_WITH_SNAPPY=OFF
         # Never a system package: CI runners and wheel builders have none of them. Arrow downloads
-        # and builds what parquet needs (Thrift, Boost, zlib, Snappy, simdjson, xsimd, uriparser) and merges
+        # and builds what parquet needs (Thrift, Boost, zlib, zstd, simdjson, xsimd, uriparser) and merges
         # the static ones into arrow_bundled_dependencies.
         -DARROW_DEPENDENCY_SOURCE=BUNDLED
         # No instruction set above the compiler's baseline, compiled in or dispatched at run time:
@@ -181,8 +183,10 @@ function(quiver_add_arrow)
         # defaults are SSE4.2 at compile time and up to AVX-512 kernels chosen at run time.
         -DARROW_SIMD_LEVEL=NONE
         -DARROW_RUNTIME_SIMD_LEVEL=NONE
-        # Those two do not reach the bundled Snappy; see the file written below.
-        -DCMAKE_PROJECT_INCLUDE=${arrow_root}/snappy_no_simd.cmake
+        # Those two do not reach the bundled zstd, and it needs nothing: it compiles BMI2 in only
+        # under -mbmi2 or /arch:AVX2 and otherwise picks its BMI2 functions by CPUID (GCC, Clang).
+        # Disassembled on MSVC: the only instructions above SSE2 in zstd_static.lib are the
+        # Release auto-vectorizer's, each behind its own __isa_available check.
         # On by default, and each one is another bundled library to download and build.
         -DARROW_MIMALLOC=OFF
         -DARROW_WITH_RE2=OFF
@@ -195,13 +199,6 @@ function(quiver_add_arrow)
         -DARROW_USE_CCACHE=OFF
         -DARROW_USE_SCCACHE=OFF
     )
-    # Snappy decides on SSSE3, SSE4.2 CRC32 and BMI2 by compiling an intrinsic, which MSVC accepts
-    # with no /arch flag: it then used crc32 unconditionally in the compressor, which runs on every
-    # file creation. Arrow hands CMAKE_PROJECT_INCLUDE on to the projects it builds, and a variable
-    # that is already set makes check_cxx_source_compiles skip its probe.
-    file(CONFIGURE OUTPUT "${arrow_root}/snappy_no_simd.cmake" @ONLY CONTENT
-        "set(SNAPPY_HAVE_SSSE3 0)\nset(SNAPPY_HAVE_X86_CRC32 0)\nset(SNAPPY_HAVE_BMI2 0)\n")
-
     # What a child CMake cannot see. CMAKE_<LANG>_FLAGS are deliberately not forwarded: the
     # coverage job's --coverage would instrument all of Arrow.
     if(NOT CMAKE_GENERATOR MATCHES "Visual Studio")
@@ -225,7 +222,7 @@ function(quiver_add_arrow)
         endif()
         list(APPEND args -DCMAKE_OSX_DEPLOYMENT_TARGET=${osx_target})
         # Arrow does not hand the deployment target to the dependencies it builds as external
-        # projects (Snappy, zlib); the environment variable reaches them.
+        # projects (zstd, zlib); the environment variable reaches them.
         set(build_env ${CMAKE_COMMAND} -E env MACOSX_DEPLOYMENT_TARGET=${osx_target})
         # A toolchain file is not forwarded here: the Dart hook's is an iOS toolchain driving a
         # host macOS build, and it takes its PLATFORM from the command line, which Arrow's own

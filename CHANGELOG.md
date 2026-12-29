@@ -56,12 +56,18 @@ callers to change something are prefixed **BREAKING** and say what to do.
 
 - **Building Quiver from source now builds Apache Arrow C++ 27.0.0** (its parquet module, static,
   private to `libquiver`). The first configure-and-build downloads Arrow and the dependencies it
-  bundles (Thrift, Boost, zlib, Snappy, simdjson, xsimd, uriparser) and takes several minutes longer (a clean
+  bundles (Thrift, Boost, zlib, Zstandard, simdjson, xsimd, uriparser) and takes several minutes longer (a clean
   Debug build on a 14-core Windows machine went from 4.7 to 7.5 minutes); no system package is
   needed. No API changed. Binary files are created and their footers read through it: a file that
   is not valid Parquet is refused with `... is not a Quiver binary file: it is not a valid Parquet
   file: <Arrow's reason>`, and creating a file takes about 10 seconds per GB of values in a Release build.
-  A file with more than about 30,000 labels is about 25% larger than its values.
+  The dimension and label columns are Zstandard-compressed and add under 1% to the values for most
+  files (0.7% at 2,700 cells x 100,000 labels). A label count that is not a multiple of 8 costs
+  more, the most when it is odd (at about 100,000 labels: 0.4% to 0.6% for a multiple of 8, 1.0%
+  for a multiple of 4, 1.3% for an even count, 3% for an odd one; 9% at 300,001). Above about
+  1,000,000 labels the label column is not fixed: it adds 4% to 9% for a multiple of 8 (4.2% at
+  1,000,000, 9.1% at 2,000,000) and about 30% for an odd count (29% at 1,100,001 and 1,500,001),
+  against 39% to 48% before.
 
   *Adapt:* on Windows without long paths enabled, a build directory deeper than about 50
   characters may fail to unpack Arrow's bundled Boost (not reproduced; the Dart hook and the wheel

@@ -14,7 +14,7 @@
 //   required int32 <dimension 1..n>   1-based, the values of the dims map
 //   required binary label (STRING)
 //   required double value
-// The dimension and label columns are dictionary-encoded and Snappy-compressed, and are written once.
+// The dimension and label columns are dictionary-encoded and Zstandard-compressed, and are written once.
 // Each row group's value chunk is one PLAIN, uncompressed data page with no statistics and no CRC, so
 // its payload is the raw little-endian doubles of whole records and can be overwritten in place.
 // The file's BinaryMetadata travels as TOML under the footer key "quiver".
